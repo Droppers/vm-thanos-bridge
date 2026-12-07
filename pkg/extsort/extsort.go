@@ -6,6 +6,12 @@
 //
 // Used by the block builder (whole 2h windows) and by the StoreAPI (query
 // results must be streamed sorted by labels).
+//
+// Duplicate timestamps within a series are resolved deterministically: the
+// sample from the record added last wins, whether or not the sorter spilled.
+// At most MaxFanIn runs are merged at once (more runs are merged in
+// intermediate passes), which bounds open files and read buffers. Memory per
+// series is not bounded: all fragments of one series are merged in memory.
 package extsort
 
 import (
@@ -28,7 +34,11 @@ import (
 type Record struct {
 	Labels labels.Labels
 	Chunks []xorchunk.Chunk
+	seq    uint64 // insertion order, tie-breaker for equal labels
 }
+
+// MaxFanIn is the maximum number of runs merged at once.
+var MaxFanIn = 128
 
 // Sorter buffers records and spills sorted runs to dir when the buffer exceeds limit bytes.
 type Sorter struct {
@@ -36,10 +46,12 @@ type Sorter struct {
 	limit   int
 	symbols bool
 
-	recs []Record
-	size int
-	syms map[string]struct{}
-	runs int
+	recs   []Record
+	size   int
+	syms   map[string]struct{}
+	runs   int // run files currently on disk
+	spills int // runs ever spilled (stats)
+	seq    uint64
 
 	// Stats
 	Records   int
@@ -60,8 +72,8 @@ func New(dir string, limit int, collectSymbols bool) *Sorter {
 	return s
 }
 
-// Runs returns the number of spilled runs so far.
-func (s *Sorter) Runs() int { return s.runs }
+// Runs returns the number of runs spilled so far.
+func (s *Sorter) Runs() int { return s.spills }
 
 // Close removes the run files.
 func (s *Sorter) Close() error { return os.RemoveAll(s.dir) }
@@ -79,6 +91,8 @@ func (s *Sorter) Add(r Record) error {
 	for _, c := range r.Chunks {
 		sz += len(c.Data) + 48
 	}
+	r.seq = s.seq
+	s.seq++
 	s.recs = append(s.recs, r)
 	s.size += sz
 	s.Records++
@@ -141,6 +155,7 @@ func (s *Sorter) spill() error {
 		s.syms = map[string]struct{}{}
 	}
 	s.runs++
+	s.spills++
 	clear(s.recs)
 	s.recs = s.recs[:0]
 	s.size = 0
@@ -151,10 +166,153 @@ func (s *Sorter) spill() error {
 // (so everything is merged from runs); otherwise the buffer is sorted in memory.
 func (s *Sorter) finish() error {
 	if s.runs > 0 {
-		return s.spill()
+		if err := s.spill(); err != nil {
+			return err
+		}
+		return s.reduceRuns()
 	}
 	s.sortBuffer()
 	return nil
+}
+
+func tmpRunPath(dir string, i int) string {
+	return filepath.Join(dir, fmt.Sprintf("merged-run-%05d", i))
+}
+func tmpSymPath(dir string, i int) string {
+	return filepath.Join(dir, fmt.Sprintf("merged-sym-%05d", i))
+}
+
+// reduceRuns merges runs in groups of MaxFanIn until at most MaxFanIn are left.
+// Records keep their sequence numbers; equal labels are merged by Iterate.
+func (s *Sorter) reduceRuns() error {
+	fanIn := max(MaxFanIn, 2)
+	for s.runs > fanIn {
+		groups := (s.runs + fanIn - 1) / fanIn
+		for g := 0; g < groups; g++ {
+			lo, hi := g*fanIn, min((g+1)*fanIn, s.runs)
+			if err := s.mergeRuns(lo, hi, tmpRunPath(s.dir, g)); err != nil {
+				return fmt.Errorf("merge runs: %w", err)
+			}
+			if s.symbols {
+				if err := s.mergeSyms(lo, hi, tmpSymPath(s.dir, g)); err != nil {
+					return fmt.Errorf("merge symbols: %w", err)
+				}
+			}
+		}
+		for i := 0; i < s.runs; i++ {
+			_ = os.Remove(runPath(s.dir, i))
+			_ = os.Remove(symPath(s.dir, i))
+		}
+		for g := 0; g < groups; g++ {
+			if err := os.Rename(tmpRunPath(s.dir, g), runPath(s.dir, g)); err != nil {
+				return err
+			}
+			if s.symbols {
+				if err := os.Rename(tmpSymPath(s.dir, g), symPath(s.dir, g)); err != nil {
+					return err
+				}
+			}
+		}
+		s.runs = groups
+	}
+	return nil
+}
+
+// openRuns opens runs [lo, hi) as a heap ordered by (labels, insertion order).
+func (s *Sorter) openRuns(lo, hi int) (*runHeap, func(), error) {
+	h := &runHeap{}
+	var files []*os.File
+	closeAll := func() {
+		for _, f := range files {
+			f.Close()
+		}
+	}
+	for i := lo; i < hi; i++ {
+		rr, err := openRun(runPath(s.dir, i), readBufferSize(hi-lo))
+		if rr != nil && rr.f != nil {
+			files = append(files, rr.f)
+		}
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		if !rr.done {
+			*h = append(*h, rr)
+		}
+	}
+	heap.Init(h)
+	return h, closeAll, nil
+}
+
+func (s *Sorter) mergeRuns(lo, hi int, out string) error {
+	h, closeAll, err := s.openRuns(lo, hi)
+	if err != nil {
+		return err
+	}
+	defer closeAll()
+	return writeFile(out, func(w *bufio.Writer) error {
+		var buf []byte
+		for h.Len() > 0 {
+			top := (*h)[0]
+			buf = encodeRecord(buf[:0], top.cur) // before next(): labels point into the reader's scratch
+			if _, err := w.Write(buf); err != nil {
+				return err
+			}
+			if err := top.next(); err != nil {
+				return err
+			}
+			if top.done {
+				heap.Pop(h)
+			} else {
+				heap.Fix(h, 0)
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Sorter) mergeSyms(lo, hi int, out string) error {
+	h := &symHeap{}
+	for i := lo; i < hi; i++ {
+		f, err := os.Open(symPath(s.dir, i))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sr := &symReader{r: bufio.NewReaderSize(f, 32<<10)}
+		if err := sr.next(); err != nil {
+			return err
+		}
+		if !sr.done {
+			*h = append(*h, sr)
+		}
+	}
+	heap.Init(h)
+	return writeFile(out, func(w *bufio.Writer) error {
+		var last string
+		first := true
+		for h.Len() > 0 {
+			top := (*h)[0]
+			if first || top.cur != last {
+				if _, err := w.Write(binary.AppendUvarint(nil, uint64(len(top.cur)))); err != nil {
+					return err
+				}
+				if _, err := w.WriteString(top.cur); err != nil {
+					return err
+				}
+				last, first = top.cur, false
+			}
+			if err := top.next(); err != nil {
+				return err
+			}
+			if top.done {
+				heap.Pop(h)
+			} else {
+				heap.Fix(h, 0)
+			}
+		}
+		return nil
+	})
 }
 
 // Symbols calls fn for every distinct label name/value in sorted order.
@@ -231,18 +389,11 @@ func (s *Sorter) Iterate(fn func(Record) error) error {
 			return r, true, nil
 		}
 	} else {
-		h := &runHeap{}
-		for i := 0; i < s.runs; i++ {
-			rr, err := openRun(runPath(s.dir, i), readBufferSize(s.runs))
-			if err != nil {
-				return err
-			}
-			defer rr.f.Close()
-			if !rr.done {
-				*h = append(*h, rr)
-			}
+		h, closeAll, err := s.openRuns(0, s.runs)
+		if err != nil {
+			return err
 		}
-		heap.Init(h)
+		defer closeAll()
 		next = func() (Record, bool, error) {
 			if h.Len() == 0 {
 				return Record{}, false, nil
@@ -358,9 +509,11 @@ func writeFile(path string, fn func(*bufio.Writer) error) error {
 
 // Record layout:
 //
+//	uvarint seq
 //	uvarint numLabels, then per label: uvarint len, name, uvarint len, value
 //	uvarint numChunks, then per chunk: varint mint, uvarint (maxt-mint), uvarint len, data
 func encodeRecord(buf []byte, r Record) []byte {
+	buf = binary.AppendUvarint(buf, r.seq)
 	buf = binary.AppendUvarint(buf, uint64(r.Labels.Len()))
 	r.Labels.Range(func(l labels.Label) {
 		buf = binary.AppendUvarint(buf, uint64(len(l.Name)))
@@ -403,11 +556,15 @@ func openRun(path string, bufSize int) (*runReader, error) {
 }
 
 func (rr *runReader) next() error {
-	n, err := binary.ReadUvarint(rr.r)
+	seq, err := binary.ReadUvarint(rr.r)
 	if err == io.EOF {
 		rr.done = true
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	n, err := binary.ReadUvarint(rr.r)
 	if err != nil {
 		return err
 	}
@@ -462,7 +619,7 @@ func (rr *runReader) next() error {
 		}
 		chks[i] = xorchunk.Chunk{MinTime: mint, MaxTime: mint + int64(d), Data: data}
 	}
-	rr.cur = Record{Labels: lset, Chunks: chks}
+	rr.cur = Record{Labels: lset, Chunks: chks, seq: seq}
 	return nil
 }
 
@@ -482,10 +639,15 @@ func yolo(b []byte) string {
 
 type runHeap []*runReader
 
-func (h runHeap) Len() int           { return len(h) }
-func (h runHeap) Less(i, j int) bool { return labels.Compare(h[i].cur.Labels, h[j].cur.Labels) < 0 }
-func (h runHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *runHeap) Push(x any)        { *h = append(*h, x.(*runReader)) }
+func (h runHeap) Len() int { return len(h) }
+func (h runHeap) Less(i, j int) bool {
+	if c := labels.Compare(h[i].cur.Labels, h[j].cur.Labels); c != 0 {
+		return c < 0
+	}
+	return h[i].cur.seq < h[j].cur.seq
+}
+func (h runHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *runHeap) Push(x any)   { *h = append(*h, x.(*runReader)) }
 func (h *runHeap) Pop() any {
 	old := *h
 	x := old[len(old)-1]

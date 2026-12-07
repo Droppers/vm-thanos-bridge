@@ -3,6 +3,8 @@ package vm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -10,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -128,5 +131,47 @@ func TestExportWindowShardedCoversEveryNameOnce(t *testing.T) {
 				t.Fatalf("shards=%d: %q exported %d times", shards, n, seen[n])
 			}
 		}
+	}
+}
+
+func TestFormatTime(t *testing.T) {
+	for ms, want := range map[int64]string{0: "0.000", 1500: "1.500", -1: "-0.001", -1500: "-1.500", -1000: "-1.000", 1796659155123: "1796659155.123"} {
+		if got := FormatTime(ms); got != want {
+			t.Errorf("FormatTime(%d) = %q, want %q", ms, got, want)
+		}
+	}
+	if got := FormatTime(math.MinInt64); got != "-9223372036854775.808" {
+		t.Errorf("FormatTime(MinInt64) = %q", got)
+	}
+}
+
+// An error from the callback must abort the export instead of draining the
+// rest of a large response.
+func TestExportStopsEarlyOnCallbackError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl := w.(http.Flusher)
+		for i := 0; i < 100; i++ {
+			fmt.Fprintf(w, `{"metric":{"__name__":"m%d"},"values":[1],"timestamps":[1000]}`+"\n", i)
+			fl.Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop")
+	start := time.Now()
+	err = c.Export(context.Background(), []string{`{__name__=~"m.*"}`}, 0, 2000, func(*Series) error { return stop })
+	if !errors.Is(err, stop) {
+		t.Fatalf("want the callback error, got %v", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("export kept reading after the error: %s", d)
 	}
 }

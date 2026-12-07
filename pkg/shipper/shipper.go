@@ -3,13 +3,16 @@
 // shipper does for Prometheus blocks.
 //
 // Guarantees it aims for (see shipper_test.go):
-//   - at most one block per window and replica, also when an upload response is
-//     lost or the process crashes mid-upload (in-flight ULIDs are persisted and
-//     reconciled against the bucket);
+//   - at most one block per window and replica: the block ULID is persisted
+//     before the upload, failed uploads are retried with the same block (same
+//     ULID), and an in-flight block is always resolved against the bucket
+//     before a window is built again;
 //   - never skip a window silently (windows that can no longer be shipped are
 //     recorded as abandoned and counted);
 //   - the StoreAPI keeps serving a window until it has been in the bucket for a
-//     grace period (Store Gateway sync + Query endpoint refresh).
+//     grace period (Store Gateway sync + Query endpoint refresh);
+//   - failures back off per window, and a bucket outage does not make every
+//     pending window rebuild from VictoriaMetrics every interval.
 package shipper
 
 import (
@@ -17,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -40,18 +44,20 @@ import (
 
 // Options configures the shipper.
 type Options struct {
-	BlockDuration   time.Duration // window size, 2h like Prometheus
-	UploadDelay     time.Duration // wait after window end before building (late samples)
-	InitialBackfill time.Duration // on first start, also ship windows this far back
-	MaxCatchUp      time.Duration // never build windows older than this (must be < Retention)
-	Retention       time.Duration // VictoriaMetrics retention
-	HandoffGrace    time.Duration // keep serving a window via StoreAPI this long after upload
-	Interval        time.Duration // how often to check for closed windows
-	Dir             string        // working dir (builds + state file); should be on a PVC
-	RunBufferBytes  int
-	ExternalLabels  labels.Labels
-	ReplicaLabels   []string // external label names Thanos deduplicates on (e.g. prometheus_replica)
-	ScanBucket      bool     // scan bucket metas on start to avoid overlapping uploads
+	BlockDuration    time.Duration // window size, 2h like Prometheus
+	UploadDelay      time.Duration // wait after window end before building (late samples)
+	ExtraUploadDelay time.Duration // added to UploadDelay, e.g. to stagger replicas
+	InitialBackfill  time.Duration // on first start, also ship windows this far back
+	MaxCatchUp       time.Duration // never build windows older than this (must be < Retention)
+	Retention        time.Duration // VictoriaMetrics retention
+	HandoffGrace     time.Duration // keep serving a window via StoreAPI this long after upload
+	Interval         time.Duration // how often to check for closed windows
+	MaxBackoff       time.Duration // cap of the per-window retry backoff (default 30m)
+	Dir              string        // working dir (builds + state file); should be on a PVC
+	RunBufferBytes   int
+	ExternalLabels   labels.Labels
+	ReplicaLabels    []string // external label names Thanos deduplicates on (e.g. prometheus_replica)
+	ScanBucket       bool     // scan bucket metas on start to avoid overlapping uploads
 	// ExportShards splits each window export by metric name to bound
 	// VictoriaMetrics' memory. 0 = auto (about SeriesPerShard series each).
 	ExportShards   int
@@ -64,12 +70,16 @@ const (
 	statusEmpty     = "empty"
 	statusCovered   = "covered-in-bucket"
 	statusAbandoned = "abandoned"
+
+	stateVersion = 2
 )
 
 type windowState struct {
-	Status     string `json:"status"`
-	ULID       string `json:"ulid,omitempty"`
-	UploadedAt int64  `json:"uploaded_at,omitempty"` // ms
+	Status string `json:"status"`
+	ULID   string `json:"ulid,omitempty"`
+	// UploadedAt is when the data became available in the bucket (ms): our
+	// upload, or the creation time of the newest covering block.
+	UploadedAt int64 `json:"uploaded_at,omitempty"`
 }
 
 type state struct {
@@ -83,7 +93,37 @@ type state struct {
 	Shipped map[string]string `json:"shipped,omitempty"`
 }
 
-type interval struct{ mint, maxt int64 }
+func (st state) clone() state {
+	c := st
+	c.Windows = maps.Clone(st.Windows)
+	if c.Windows == nil {
+		c.Windows = map[string]windowState{}
+	}
+	c.Inflight = maps.Clone(st.Inflight)
+	if c.Inflight == nil {
+		c.Inflight = map[string]string{}
+	}
+	c.Shipped = nil
+	return c
+}
+
+// interval is a time range covered by a block in the bucket. created is when
+// it became available there (ms).
+type interval struct{ mint, maxt, created int64 }
+
+// attempt is the in-memory retry state of a window.
+type attempt struct {
+	failures int
+	next     int64               // earliest next try (ms)
+	block    *blockbuilder.Stats // built block kept for upload retries
+}
+
+// bucketError marks failures of the object storage itself: later windows
+// would fail the same way, so a sync round stops at the first one.
+type bucketError struct{ err error }
+
+func (e *bucketError) Error() string { return e.err.Error() }
+func (e *bucketError) Unwrap() error { return e.err }
 
 // Shipper uploads blocks built from VictoriaMetrics.
 type Shipper struct {
@@ -94,14 +134,22 @@ type Shipper struct {
 
 	mu         sync.Mutex
 	st         state
+	resetFloor bool // state was unusable and reset: start from the catch-up cutoff
 	covered    []interval
 	lastSeries int64
+	attempts   map[int64]*attempt
+	// Object storage backoff: after a bucket error nothing is built or uploaded
+	// until bucketRetryAt (a storage outage must not make the shipper build
+	// every pending window and keep all those blocks on disk).
+	bucketFailures int
+	bucketRetryAt  int64
 
 	windows      *prometheus.CounterVec
 	lastWindow   prometheus.Gauge
 	lastSuccess  prometheus.Gauge
 	pending      prometheus.Gauge
 	oldestAge    prometheus.Gauge
+	storeStart   prometheus.Gauge
 	phase        *prometheus.HistogramVec
 	blockSeries  prometheus.Gauge
 	blockSamples prometheus.Gauge
@@ -115,6 +163,9 @@ func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg
 	if opts.Interval <= 0 {
 		opts.Interval = time.Minute
 	}
+	if opts.MaxBackoff <= 0 {
+		opts.MaxBackoff = 30 * time.Minute
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -126,7 +177,7 @@ func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg
 	}
 	f := promauto.With(reg)
 	s := &Shipper{
-		logger: logger, vm: c, bkt: bkt, opts: opts,
+		logger: logger, vm: c, bkt: bkt, opts: opts, attempts: map[int64]*attempt{},
 		windows: f.NewCounterVec(prometheus.CounterOpts{
 			Name: "vmbridge_shipper_windows_total",
 			Help: "Processed windows by result (uploaded, empty, covered, failed, abandoned, recovered).",
@@ -138,11 +189,16 @@ func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg
 			Name: "vmbridge_shipper_last_success_timestamp_seconds", Help: "Time of the last successful upload.",
 		}),
 		pending: f.NewGauge(prometheus.GaugeOpts{
-			Name: "vmbridge_shipper_pending_windows", Help: "Closed windows not yet shipped.",
+			Name: "vmbridge_shipper_pending_windows", Help: "Closed windows past the upload delay that are not shipped yet.",
 		}),
 		oldestAge: f.NewGauge(prometheus.GaugeOpts{
 			Name: "vmbridge_shipper_oldest_unshipped_window_age_seconds",
-			Help: "Time since the end of the oldest closed window that is not in the bucket (0 = none). Alert well before max-catch-up.",
+			Help: "Time since the end of the oldest closed window whose data is not in the bucket (0 = none). " +
+				"Normally stays below upload delay + build time; alert well before max-catch-up.",
+		}),
+		storeStart: f.NewGauge(prometheus.GaugeOpts{
+			Name: "vmbridge_shipper_storeapi_window_start_timestamp_seconds",
+			Help: "Start of the oldest window the StoreAPI keeps serving because it is not yet reliably queryable from the bucket.",
 		}),
 		phase: f.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "vmbridge_shipper_phase_duration_seconds", Help: "Duration of block build/upload phases.",
@@ -167,8 +223,12 @@ func (s *Shipper) dur() int64 { return s.opts.BlockDuration.Milliseconds() }
 
 func (s *Shipper) statePath() string { return filepath.Join(s.opts.Dir, "vmbridge-shipper.json") }
 
+// loadState reads the state file. A file that cannot be used (corrupt, or
+// written by a newer version) is moved aside: the shipper then starts over from
+// the catch-up cutoff and relies on the bucket scan, which is replica-aware and
+// fails closed, to skip what is already uploaded.
 func (s *Shipper) loadState() error {
-	s.st = state{Version: 2, Windows: map[string]windowState{}, Inflight: map[string]string{}}
+	s.st = state{Version: stateVersion}.clone()
 	b, err := os.ReadFile(s.statePath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -176,45 +236,79 @@ func (s *Shipper) loadState() error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(b, &s.st); err != nil {
-		return fmt.Errorf("parse shipper state: %w", err)
+	var st state
+	reason := ""
+	if err := json.Unmarshal(b, &st); err != nil {
+		reason = "unparsable: " + err.Error()
+	} else if st.Version > stateVersion {
+		reason = fmt.Sprintf("written by a newer version (%d)", st.Version)
 	}
-	if s.st.Windows == nil {
-		s.st.Windows = map[string]windowState{}
+	if reason != "" {
+		aside := fmt.Sprintf("%s.unusable-%d", s.statePath(), s.now())
+		if err := os.Rename(s.statePath(), aside); err != nil {
+			return fmt.Errorf("shipper state %s and moving it aside failed: %w", reason, err)
+		}
+		level.Error(s.logger).Log("msg", "shipper state unusable, moved aside; recovering from the bucket scan", "reason", reason, "moved_to", aside)
+		s.resetFloor = true
+		return nil
 	}
-	if s.st.Inflight == nil {
-		s.st.Inflight = map[string]string{}
-	}
-	for k, v := range s.st.Shipped { // version 1
+	st = st.clone()
+	for k, v := range st.Shipped { // version 1
 		ws := windowState{Status: v}
 		if _, err := ulid.Parse(v); err == nil {
 			ws = windowState{Status: statusUploaded, ULID: v}
 		}
-		s.st.Windows[k] = ws
+		st.Windows[k] = ws
 	}
-	s.st.Shipped = nil
-	s.st.Version = 2
+	st.Version = stateVersion
+	s.st = st
 	return nil
 }
 
-// saveStateLocked persists the state; s.mu must be held.
-func (s *Shipper) saveStateLocked() error {
-	b, err := json.MarshalIndent(s.st, "", "  ")
+// writeState persists st durably (write, fsync, rename, fsync dir).
+func (s *Shipper) writeState(st state) error {
+	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmp := s.statePath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.statePath())
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.statePath()); err != nil {
+		return err
+	}
+	if d, err := os.Open(s.opts.Dir); err == nil {
+		_ = d.Sync() // best effort: not every platform supports fsync on directories
+		d.Close()
+	}
+	return nil
 }
 
-func (s *Shipper) update(fn func()) error {
+// update applies fn to a copy of the state and persists it; the in-memory
+// state only advances when the write succeeded.
+func (s *Shipper) update(fn func(*state)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	fn()
-	return s.saveStateLocked()
+	next := s.st.clone()
+	fn(&next)
+	if err := s.writeState(next); err != nil {
+		return fmt.Errorf("persist shipper state: %w", err)
+	}
+	s.st = next
+	return nil
 }
 
 func key(ms int64) string { return strconv.FormatInt(ms, 10) }
@@ -272,45 +366,56 @@ func (s *Shipper) Run(ctx context.Context) error {
 	}
 }
 
-// reconcileInflight resolves uploads interrupted by a crash or a lost response:
-// a block whose meta.json exists is complete; anything else is a partial upload.
+// reconcileInflight resolves all persisted in-flight uploads (start-up).
 func (s *Shipper) reconcileInflight(ctx context.Context) error {
 	s.mu.Lock()
-	inflight := make(map[string]string, len(s.st.Inflight))
-	for k, v := range s.st.Inflight {
-		inflight[k] = v
-	}
+	inflight := maps.Clone(s.st.Inflight)
 	s.mu.Unlock()
-	for w, idStr := range inflight {
-		id, err := ulid.Parse(idStr)
+	for w, id := range inflight {
+		ms, err := strconv.ParseInt(w, 10, 64)
 		if err != nil {
 			continue
 		}
-		complete, err := s.bkt.Exists(ctx, path.Join(idStr, blockbuilder.MetaFilename))
-		if err != nil {
+		if _, err := s.reconcileOne(ctx, ms, id); err != nil {
 			return err
-		}
-		if !complete {
-			if err := blockbuilder.DeletePartial(ctx, s.bkt, id); err != nil {
-				level.Warn(s.logger).Log("msg", "could not delete partial upload", "ulid", idStr, "err", err)
-			}
-		}
-		ms, _ := strconv.ParseInt(w, 10, 64)
-		if err := s.update(func() {
-			delete(s.st.Inflight, w)
-			if complete {
-				s.st.Windows[w] = windowState{Status: statusUploaded, ULID: idStr, UploadedAt: s.now()}
-				s.covered = append(s.covered, interval{ms, ms + s.dur()})
-			}
-		}); err != nil {
-			return err
-		}
-		if complete {
-			s.windows.WithLabelValues("recovered").Inc()
-			level.Info(s.logger).Log("msg", "in-flight upload was complete, window marked shipped", "ulid", idStr)
 		}
 	}
 	return nil
+}
+
+// reconcileOne resolves an in-flight upload: a block whose meta.json exists is
+// complete (the window is marked uploaded); anything else is a partial upload
+// and is deleted. An error means the outcome is unknown; the entry is kept.
+func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (complete bool, err error) {
+	k := key(mint)
+	id, perr := ulid.Parse(idStr)
+	if perr != nil {
+		return false, s.update(func(st *state) { delete(st.Inflight, k) })
+	}
+	complete, err = s.bkt.Exists(ctx, path.Join(idStr, blockbuilder.MetaFilename))
+	if err != nil {
+		return false, err
+	}
+	if !complete {
+		if err := blockbuilder.DeletePartial(ctx, s.bkt, id); err != nil {
+			// Not a block without meta.json, so no duplicate; the compactor cleans it up eventually.
+			level.Warn(s.logger).Log("msg", "could not delete partial upload", "ulid", idStr, "err", err)
+		}
+		return false, s.update(func(st *state) { delete(st.Inflight, k) })
+	}
+	now := s.now()
+	if err := s.update(func(st *state) {
+		delete(st.Inflight, k)
+		st.Windows[k] = windowState{Status: statusUploaded, ULID: idStr, UploadedAt: now}
+	}); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	s.covered = append(s.covered, interval{mint, mint + s.dur(), now})
+	s.mu.Unlock()
+	s.windows.WithLabelValues("recovered").Inc()
+	level.Info(s.logger).Log("msg", "in-flight upload was complete, window marked shipped", "ulid", idStr)
+	return true, nil
 }
 
 func (s *Shipper) withoutReplicaLabels(l labels.Labels) labels.Labels {
@@ -323,9 +428,10 @@ func (s *Shipper) withoutReplicaLabels(l labels.Labels) labels.Labels {
 
 // scanBucket records the raw-resolution time ranges already in the bucket for
 // this stream: blocks with exactly our external labels, and blocks the
-// compactor produced by deduplicating replicas (see isDedupOf).
-// Blocks of other replicas do not count: each replica ships its own data.
-// Unreadable metadata fails the scan (fail closed).
+// compactor produced by deduplicating replicas (see isDedupOf). Blocks of other
+// replicas do not count (each replica ships its own data), nor do blocks
+// marked for deletion (they are being replaced or expire). Unreadable metadata
+// or marker state fails the scan (fail closed).
 func (s *Shipper) scanBucket(ctx context.Context) error {
 	start := time.Now()
 	var ids []string
@@ -343,6 +449,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 	var (
 		mu       sync.Mutex
 		covered  []interval
+		marked   int
 		firstErr error
 		wg       sync.WaitGroup
 		sem      = make(chan struct{}, 16)
@@ -380,11 +487,21 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 			bl := labels.FromMap(m.Thanos.Labels)
 			ours := labels.Equal(bl, s.opts.ExternalLabels)
 			dedup := len(s.opts.ReplicaLabels) > 0 && s.isDedupOf(bl, dedupLabels)
-			if ours || dedup {
-				mu.Lock()
-				covered = append(covered, interval{m.MinTime, m.MaxTime})
-				mu.Unlock()
+			if !ours && !dedup {
+				return
 			}
+			isMarked, err := s.bkt.Exists(ctx, path.Join(id, blockbuilder.DeletionMarkFilename))
+			if err != nil {
+				fail(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if isMarked {
+				marked++
+				return
+			}
+			covered = append(covered, interval{m.MinTime, m.MaxTime, int64(ulid.MustParse(id).Time())})
 		}(id)
 	}
 	wg.Wait()
@@ -394,7 +511,8 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 	s.mu.Lock()
 	s.covered = covered
 	s.mu.Unlock()
-	level.Info(s.logger).Log("msg", "bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "took", time.Since(start).Round(time.Millisecond))
+	level.Info(s.logger).Log("msg", "bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "marked_for_deletion", marked,
+		"took", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 
@@ -416,8 +534,9 @@ func (s *Shipper) isDedupOf(bl, dedupLabels labels.Labels) bool {
 	return true
 }
 
-// isCovered reports whether [mint, maxt) is entirely covered by blocks in the bucket.
-func (s *Shipper) isCovered(mint, maxt int64) bool {
+// coverage reports whether [mint, maxt) is entirely covered by blocks in the
+// bucket, and when the newest of the covering blocks became available.
+func (s *Shipper) coverage(mint, maxt int64) (bool, int64) {
 	s.mu.Lock()
 	ivs := slices.Clone(s.covered)
 	s.mu.Unlock()
@@ -430,20 +549,21 @@ func (s *Shipper) isCovered(mint, maxt int64) bool {
 		}
 		return 0
 	})
-	cur := mint
+	cur, created := mint, int64(0)
 	for _, iv := range ivs {
 		if iv.maxt <= cur {
 			continue
 		}
 		if iv.mint > cur {
-			return false
+			return false, 0
 		}
 		cur = iv.maxt
+		created = max(created, iv.created)
 		if cur >= maxt {
-			return true
+			return true, created
 		}
 	}
-	return cur >= maxt
+	return cur >= maxt, created
 }
 
 // windowDone reports whether a window's data no longer needs the StoreAPI.
@@ -452,27 +572,36 @@ func (s *Shipper) windowDone(ws windowState, ok bool, now int64) bool {
 		return false
 	}
 	switch ws.Status {
-	case statusEmpty, statusCovered:
+	case statusEmpty:
 		return true
-	case statusUploaded:
+	case statusUploaded, statusCovered:
 		return ws.UploadedAt == 0 || now-ws.UploadedAt >= s.opts.HandoffGrace.Milliseconds()
 	}
 	return false // abandoned: still in VM until retention
 }
 
+func inBucket(ws windowState, ok bool) bool {
+	return ok && (ws.Status == statusUploaded || ws.Status == statusCovered || ws.Status == statusEmpty)
+}
+
+// firstWindowLocked is the first window that may still matter (s.mu held).
+func (s *Shipper) firstWindowLocked(now int64) int64 {
+	dur := s.dur()
+	if s.st.Floor == 0 {
+		return floorTo(now-s.opts.InitialBackfill.Milliseconds(), dur)
+	}
+	return max(s.st.Floor, floorTo(now-s.opts.Retention.Milliseconds(), dur))
+}
+
 // OldestUnshipped returns the start (ms) of the oldest window, within VM
 // retention, whose data is not yet reliably queryable from the bucket (not
-// uploaded, abandoned, or uploaded less than HandoffGrace ago), or the start
-// of the current window if all closed windows are done.
+// uploaded, abandoned, or in the bucket for less than HandoffGrace), or the
+// start of the current window if all closed windows are done.
 func (s *Shipper) OldestUnshipped() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, dur := s.now(), s.dur()
-	start := max(s.st.Floor, floorTo(now-s.opts.Retention.Milliseconds(), dur))
-	if s.st.Floor == 0 {
-		start = floorTo(now-s.opts.InitialBackfill.Milliseconds(), dur)
-	}
-	for w := start; w+dur <= now; w += dur {
+	for w := s.firstWindowLocked(now); w+dur <= now; w += dur {
 		ws, ok := s.st.Windows[key(w)]
 		if !s.windowDone(ws, ok, now) {
 			return w
@@ -481,155 +610,289 @@ func (s *Shipper) OldestUnshipped() int64 {
 	return floorTo(now, dur)
 }
 
+// oldestNotInBucket returns the start of the oldest closed window whose data is
+// not in the bucket, or -1.
+func (s *Shipper) oldestNotInBucket() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now, dur := s.now(), s.dur()
+	for w := s.firstWindowLocked(now); w+dur <= now; w += dur {
+		if ws, ok := s.st.Windows[key(w)]; !inBucket(ws, ok) {
+			return w
+		}
+	}
+	return -1
+}
+
+func (s *Shipper) backoff(failures int) time.Duration {
+	d := s.opts.Interval
+	for i := 1; i < failures && d < s.opts.MaxBackoff; i++ {
+		d *= 2
+	}
+	return min(d, s.opts.MaxBackoff)
+}
+
+func (s *Shipper) getAttempt(w int64) *attempt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.attempts[w]
+	if a == nil {
+		a = &attempt{}
+		s.attempts[w] = a
+	}
+	return a
+}
+
+// dropAttempt forgets the retry state of a window and removes its kept block.
+func (s *Shipper) dropAttempt(w int64) {
+	s.mu.Lock()
+	a := s.attempts[w]
+	delete(s.attempts, w)
+	s.mu.Unlock()
+	if a != nil && a.block != nil {
+		_ = os.RemoveAll(a.block.Dir)
+	}
+}
+
 // Sync ships all closed windows that are not shipped yet, oldest first.
 func (s *Shipper) Sync(ctx context.Context) error {
 	now, dur := s.now(), s.dur()
-	lastStart := floorTo(now-s.opts.UploadDelay.Milliseconds()-dur, dur)
+	lastStart := floorTo(now-(s.opts.UploadDelay+s.opts.ExtraUploadDelay).Milliseconds()-dur, dur)
+	cutoffOf := func(floor int64) int64 {
+		if s.opts.MaxCatchUp > 0 {
+			return max(floor, floorTo(now-s.opts.MaxCatchUp.Milliseconds(), dur)+dur)
+		}
+		return floor
+	}
 
 	s.mu.Lock()
-	if s.st.Floor == 0 {
-		s.st.Floor = floorTo(now-s.opts.InitialBackfill.Milliseconds(), dur)
-		if err := s.saveStateLocked(); err != nil {
-			s.mu.Unlock()
+	needFloor := s.st.Floor == 0
+	s.mu.Unlock()
+	if needFloor {
+		floor := floorTo(now-s.opts.InitialBackfill.Milliseconds(), dur)
+		if s.resetFloor && s.opts.ScanBucket {
+			floor = cutoffOf(floorTo(now-s.opts.Retention.Milliseconds(), dur))
+		}
+		if err := s.update(func(st *state) { st.Floor = floor }); err != nil {
 			return err
 		}
 	}
-	cutoff := s.st.Floor
-	if s.opts.MaxCatchUp > 0 {
-		cutoff = max(cutoff, floorTo(now-s.opts.MaxCatchUp.Milliseconds(), dur)+dur)
-	}
+
+	s.mu.Lock()
+	cutoff := cutoffOf(s.st.Floor)
 	// Windows that fell behind the catch-up cutoff without being shipped are
 	// recorded (and counted) instead of silently skipped. They remain served by
 	// the StoreAPI until VictoriaMetrics' retention removes them.
-	var abandoned []int64
+	var abandoned, todo []int64
 	for w := max(s.st.Floor, floorTo(now-s.opts.Retention.Milliseconds(), dur)); w < cutoff; w += dur {
 		if _, ok := s.st.Windows[key(w)]; !ok {
-			s.st.Windows[key(w)] = windowState{Status: statusAbandoned}
 			abandoned = append(abandoned, w)
 		}
 	}
-	var todo []int64
 	for w := cutoff; w <= lastStart; w += dur {
 		if _, ok := s.st.Windows[key(w)]; !ok {
 			todo = append(todo, w)
 		}
 	}
-	if len(abandoned) > 0 {
-		_ = s.saveStateLocked()
-	}
 	s.mu.Unlock()
-	for _, w := range abandoned {
-		s.windows.WithLabelValues("abandoned").Inc()
-		level.Error(s.logger).Log("msg", "window not shipped before the catch-up cutoff; it will be missing from the bucket",
-			"window", time.UnixMilli(w).UTC().Format(time.RFC3339))
+	if len(abandoned) > 0 {
+		if err := s.update(func(st *state) {
+			for _, w := range abandoned {
+				st.Windows[key(w)] = windowState{Status: statusAbandoned}
+			}
+		}); err != nil {
+			return err
+		}
+		for _, w := range abandoned {
+			s.dropAttempt(w)
+			s.windows.WithLabelValues("abandoned").Inc()
+			level.Error(s.logger).Log("msg", "window not shipped before the catch-up cutoff; it will be missing from the bucket",
+				"window", time.UnixMilli(w).UTC().Format(time.RFC3339))
+		}
 	}
 
-	s.pending.Set(float64(len(todo)))
+	pending := len(todo)
+	s.pending.Set(float64(pending))
+	if len(todo) > 0 && s.bucketRetryAt > now {
+		s.updateGauges()
+		return nil // object storage backoff
+	}
 	var firstErr error
-	for i, w := range todo {
+	for _, w := range todo {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := s.shipWindow(ctx, w, w+dur); err != nil {
+		a := s.getAttempt(w)
+		if a.next > now {
+			continue // backing off
+		}
+		if err := s.shipWindow(ctx, w, w+dur, a); err != nil {
 			s.windows.WithLabelValues("failed").Inc()
-			level.Error(s.logger).Log("msg", "shipping window failed", "window", time.UnixMilli(w).UTC().Format(time.RFC3339), "err", err)
 			if firstErr == nil {
 				firstErr = err
 			}
+			if be := (*bucketError)(nil); errors.As(err, &be) {
+				// Object storage trouble: newer windows would fail the same way.
+				s.bucketFailures++
+				wait := s.backoff(s.bucketFailures)
+				s.bucketRetryAt = s.now() + wait.Milliseconds()
+				level.Error(s.logger).Log("msg", "object storage error, pausing the shipper", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
+					"consecutive_failures", s.bucketFailures, "retry_in", wait, "kept_block", a.block != nil, "err", err)
+				break
+			}
+			a.failures++
+			wait := s.backoff(a.failures)
+			a.next = s.now() + wait.Milliseconds()
+			level.Error(s.logger).Log("msg", "shipping window failed", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
+				"attempt", a.failures, "retry_in", wait, "err", err)
 			continue
 		}
-		s.pending.Set(float64(len(todo) - i - 1))
+		s.bucketFailures = 0
+		s.dropAttempt(w)
+		pending--
+		s.pending.Set(float64(pending))
 	}
-	s.updateOldestAge()
+	s.updateGauges()
 	s.prune()
 	return firstErr
 }
 
-func (s *Shipper) updateOldestAge() {
-	w := s.OldestUnshipped()
-	if end := w + s.dur(); end <= s.now() {
-		s.oldestAge.Set(float64(s.now()-end) / 1000)
+func (s *Shipper) updateGauges() {
+	now := s.now()
+	if w := s.oldestNotInBucket(); w >= 0 {
+		s.oldestAge.Set(float64(now-(w+s.dur())) / 1000)
 	} else {
 		s.oldestAge.Set(0)
 	}
+	s.storeStart.Set(float64(s.OldestUnshipped()) / 1000)
 }
 
 func (s *Shipper) prune() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	horizon := s.now() - s.opts.Retention.Milliseconds() - 24*time.Hour.Milliseconds()
-	changed := false
+	stale := func(k string) bool {
+		ms, err := strconv.ParseInt(k, 10, 64)
+		return err != nil || ms < horizon
+	}
+	s.mu.Lock()
+	n := 0
 	for k := range s.st.Windows {
-		if ms, err := strconv.ParseInt(k, 10, 64); err != nil || ms < horizon {
-			delete(s.st.Windows, k)
-			changed = true
+		if stale(k) {
+			n++
 		}
 	}
-	if changed {
-		_ = s.saveStateLocked()
+	for k := range s.st.Inflight {
+		if stale(k) {
+			n++ // windows long past retention: nothing left to reconcile against
+		}
+	}
+	s.mu.Unlock()
+	if n > 0 {
+		_ = s.update(func(st *state) {
+			maps.DeleteFunc(st.Windows, func(k string, _ windowState) bool { return stale(k) })
+			maps.DeleteFunc(st.Inflight, func(k string, _ string) bool { return stale(k) })
+		})
 	}
 }
 
-func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64) error {
+// shipWindow makes sure [mint, maxt) ends up in the bucket exactly once.
+func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) error {
 	logger := log.With(s.logger, "window", time.UnixMilli(mint).UTC().Format(time.RFC3339))
-	if s.isCovered(mint, maxt) {
+	k := key(mint)
+
+	// 1. Resolve an earlier attempt that may have reached the bucket.
+	s.mu.Lock()
+	inflight := s.st.Inflight[k]
+	s.mu.Unlock()
+	if inflight != "" {
+		if a.block != nil && a.block.ULID.String() == inflight {
+			return s.upload(ctx, logger, mint, maxt, a) // same block, same ULID: idempotent
+		}
+		complete, err := s.reconcileOne(ctx, mint, inflight)
+		if err != nil {
+			return &bucketError{fmt.Errorf("resolve in-flight block %s: %w", inflight, err)}
+		}
+		if complete {
+			return nil
+		}
+	}
+
+	// 2. Already in the bucket (from before a state reset, or compactor output)?
+	if ok, created := s.coverage(mint, maxt); ok {
 		level.Info(logger).Log("msg", "window already covered by blocks in the bucket, skipping")
+		if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusCovered, UploadedAt: created} }); err != nil {
+			return err
+		}
 		s.windows.WithLabelValues("covered").Inc()
-		return s.update(func() { s.st.Windows[key(mint)] = windowState{Status: statusCovered} })
+		return nil
 	}
 
-	shards := s.shards(ctx)
-	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{
-		Dir:            s.opts.Dir,
-		RunBufferBytes: s.opts.RunBufferBytes,
-		ExternalLabels: s.opts.ExternalLabels,
-	}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
-		return s.vm.ExportWindowSharded(ctx, mint, maxt-1, shards, fn)
-	})
-	if errors.Is(err, blockbuilder.ErrEmpty) {
-		level.Info(logger).Log("msg", "window has no samples")
-		s.windows.WithLabelValues("empty").Inc()
-		return s.update(func() { s.st.Windows[key(mint)] = windowState{Status: statusEmpty} })
+	// 3. Build (unless a block from a failed attempt is kept), persist the ULID, upload.
+	if a.block == nil {
+		shards := s.shards(ctx)
+		st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{
+			Dir:            s.opts.Dir,
+			RunBufferBytes: s.opts.RunBufferBytes,
+			ExternalLabels: s.opts.ExternalLabels,
+		}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
+			return s.vm.ExportWindowSharded(ctx, mint, maxt-1, shards, fn)
+		})
+		if errors.Is(err, blockbuilder.ErrEmpty) {
+			level.Info(logger).Log("msg", "window has no samples")
+			if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusEmpty} }); err != nil {
+				return err
+			}
+			s.windows.WithLabelValues("empty").Inc()
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("build: %w", err)
+		}
+		s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
+		s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
+		level.Info(logger).Log("msg", "built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "export_shards", shards,
+			"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
+		s.mu.Lock()
+		a.block = st
+		s.mu.Unlock()
 	}
-	if err != nil {
-		return fmt.Errorf("build: %w", err)
-	}
-	defer os.RemoveAll(st.Dir)
-	s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
-	s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
-
-	// Persist the ULID before uploading, so a crash or a lost response can be reconciled.
-	id := st.ULID.String()
-	if err := s.update(func() { s.st.Inflight[key(mint)] = id }); err != nil {
+	id := a.block.ULID.String()
+	if err := s.update(func(st *state) { st.Inflight[k] = id }); err != nil {
 		return err
 	}
+	return s.upload(ctx, logger, mint, maxt, a)
+}
+
+// upload uploads the kept block of a window. On failure the block and the
+// in-flight entry are kept, so a retry re-uploads the same ULID.
+func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int64, a *attempt) error {
+	st := a.block
+	id := st.ULID.String()
 	t0 := time.Now()
 	if err := blockbuilder.Upload(ctx, logger, s.bkt, st.Dir); err != nil {
 		// The response may have been lost after meta.json was stored.
 		complete, exErr := s.bkt.Exists(ctx, path.Join(id, blockbuilder.MetaFilename))
-		if exErr != nil || !complete {
-			if exErr == nil {
-				if derr := blockbuilder.DeletePartial(ctx, s.bkt, st.ULID); derr != nil {
-					level.Warn(logger).Log("msg", "could not delete partial upload", "ulid", id, "err", derr)
-				}
-				_ = s.update(func() { delete(s.st.Inflight, key(mint)) })
-			}
-			// If Exists failed, the in-flight entry stays and is reconciled on start-up.
-			return fmt.Errorf("upload %s: %w", id, err)
+		switch {
+		case exErr != nil:
+			return &bucketError{fmt.Errorf("upload %s: %v; existence check failed too: %w", id, err, exErr)}
+		case !complete:
+			return &bucketError{fmt.Errorf("upload %s: %w", id, err)}
 		}
 		level.Warn(logger).Log("msg", "upload reported an error but the block is complete in the bucket", "ulid", id, "err", err)
 	}
 	s.phase.WithLabelValues("upload").Observe(time.Since(t0).Seconds())
 	level.Info(logger).Log("msg", "uploaded block", "ulid", id, "series", st.Series, "samples", st.Samples, "upload", time.Since(t0).Round(time.Millisecond))
 
-	if err := s.update(func() {
-		delete(s.st.Inflight, key(mint))
-		s.st.Windows[key(mint)] = windowState{Status: statusUploaded, ULID: id, UploadedAt: s.now()}
-		s.covered = append(s.covered, interval{mint, maxt})
-		s.lastSeries = int64(st.Series)
+	now, k := s.now(), key(mint)
+	if err := s.update(func(stt *state) {
+		delete(stt.Inflight, k)
+		stt.Windows[k] = windowState{Status: statusUploaded, ULID: id, UploadedAt: now}
 	}); err != nil {
-		return err
+		return err // the in-flight entry stays; the next attempt reconciles it
 	}
+	s.mu.Lock()
+	s.covered = append(s.covered, interval{mint, maxt, now})
+	s.lastSeries = int64(st.Series)
+	s.mu.Unlock()
 	s.windows.WithLabelValues("uploaded").Inc()
 	s.lastWindow.Set(float64(maxt) / 1000)
 	s.lastSuccess.SetToCurrentTime()

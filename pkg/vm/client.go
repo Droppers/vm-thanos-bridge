@@ -63,13 +63,11 @@ type Series struct {
 // FormatTime renders a millisecond timestamp the way VictoriaMetrics expects it
 // (unix seconds with millisecond precision).
 func FormatTime(ms int64) string {
-	sec := ms / 1000
-	frac := ms % 1000
-	if frac < 0 {
-		sec--
-		frac += 1000
+	sign, u := "", uint64(ms)
+	if ms < 0 {
+		sign, u = "-", uint64(-(ms+1))+1 // also correct for math.MinInt64
 	}
-	return fmt.Sprintf("%d.%03d", sec, frac)
+	return fmt.Sprintf("%s%d.%03d", sign, u/1000, u%1000)
 }
 
 func (c *Client) post(ctx context.Context, path string, form url.Values) (*http.Response, error) {
@@ -148,8 +146,13 @@ func (c *Client) export(ctx context.Context, selectors []string, startMs, endMs 
 	if err != nil {
 		return err
 	}
+	complete := false
 	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		if complete {
+			_, _ = io.Copy(io.Discard, resp.Body) // let the connection be reused
+		}
+		// Otherwise close right away: draining a large export after an early
+		// error (sample limit, cancelled caller) would keep VM and us busy.
 		_ = resp.Body.Close()
 	}()
 
@@ -164,6 +167,7 @@ func (c *Client) export(ctx context.Context, selectors []string, startMs, endMs 
 		line, err = readLine(r, line[:0])
 		if err == io.EOF {
 			if len(line) == 0 {
+				complete = true
 				return nil
 			}
 		} else if err != nil {
@@ -185,6 +189,7 @@ func (c *Client) export(ctx context.Context, selectors []string, startMs, endMs 
 			}
 		}
 		if err == io.EOF {
+			complete = true
 			return nil
 		}
 		if ctx.Err() != nil {

@@ -13,6 +13,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-kit/log"
@@ -26,22 +29,46 @@ var dropTopLevel = map[string]bool{
 	"storage": true, "tracing": true, "otlp": true, "runtime": true,
 }
 
-// Only these global settings are kept. external_labels in particular must go:
-// vmagent would attach them to every series, while in this design the bridge
-// adds them (like the Thanos sidecar does), so they are not stored in VM.
+// Global settings that stay in the global section.
 var keepGlobal = map[string]bool{"scrape_interval": true, "scrape_timeout": true}
+
+// Global settings that do not affect scraping and are dropped silently.
+// external_labels in particular must go: vmagent would attach them to every
+// series, while in this design the bridge adds them (like the Thanos sidecar).
+var ignoreGlobal = map[string]bool{
+	"external_labels": true, "evaluation_interval": true, "rule_query_offset": true, "query_log_file": true,
+}
+
+// Global scrape defaults vmagent only supports per job: they are copied into
+// every job that does not set its own value (Prometheus semantics).
+var pushDown = map[string]string{"sample_limit": "sample_limit", "label_limit": "label_limit", "body_size_limit": "max_scrape_size"}
+
+// Per-job settings vmagent does not support; they are removed and reported.
+var unsupportedJob = map[string]bool{
+	"target_limit": true, "label_name_length_limit": true, "label_value_length_limit": true, "keep_dropped_targets": true,
+	"scrape_protocols": true, "fallback_scrape_protocol": true, "track_timestamps_staleness": true,
+	"scrape_native_histograms": true, "always_scrape_classic_histograms": true, "scrape_classic_histograms": true,
+	"convert_classic_histograms_to_nhcb": true, "native_histogram_bucket_limit": true, "native_histogram_min_bucket_factor": true,
+	"scrape_failure_log_file": true, "metric_name_validation_scheme": true, "metric_name_escaping_scheme": true,
+}
 
 var envRe = regexp.MustCompile(`\$\(([A-Za-z_][A-Za-z0-9_]*)\)`)
 
 // Render converts a (possibly gzipped) operator-generated Prometheus config.
 func Render(in []byte, env map[string]string) ([]byte, error) {
+	out, _, err := RenderReport(in, env)
+	return out, err
+}
+
+// RenderReport is Render, plus notes about settings vmagent cannot apply.
+func RenderReport(in []byte, env map[string]string) ([]byte, []string, error) {
 	if len(in) > 2 && in[0] == 0x1f && in[1] == 0x8b {
 		zr, err := gzip.NewReader(bytes.NewReader(in))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if in, err = io.ReadAll(zr); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	in = envRe.ReplaceAllFunc(in, func(m []byte) []byte {
@@ -53,28 +80,141 @@ func Render(in []byte, env map[string]string) ([]byte, error) {
 
 	var doc yaml.Node
 	if err := yaml.Unmarshal(in, &doc); err != nil {
-		return nil, fmt.Errorf("parse prometheus config: %w", err)
+		return nil, nil, fmt.Errorf("parse prometheus config: %w", err)
 	}
 	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		return nil, fmt.Errorf("unexpected config structure")
+		return nil, nil, fmt.Errorf("unexpected config structure")
 	}
+	var notes []string
+	defaults := map[string]*yaml.Node{} // vmagent per-job key -> value from global
 	root := doc.Content[0]
+	var jobs *yaml.Node
+	var convErr error
 	root.Content = filterMapping(root.Content, func(k string, v *yaml.Node) bool {
 		if dropTopLevel[k] {
 			return false
 		}
-		if k == "global" && v.Kind == yaml.MappingNode {
-			v.Content = filterMapping(v.Content, func(k string, _ *yaml.Node) bool { return keepGlobal[k] })
+		switch {
+		case k == "global" && v.Kind == yaml.MappingNode:
+			v.Content = filterMapping(v.Content, func(gk string, gv *yaml.Node) bool {
+				switch {
+				case keepGlobal[gk]:
+					return true
+				case ignoreGlobal[gk]:
+				case pushDown[gk] != "":
+					if gk == "body_size_limit" {
+						n, err := bodySizeNode(gv)
+						if err != nil {
+							convErr = fmt.Errorf("global.body_size_limit: %w", err)
+						} else if n != nil {
+							defaults[pushDown[gk]] = n
+						}
+					} else {
+						defaults[pushDown[gk]] = gv
+					}
+				default:
+					notes = append(notes, fmt.Sprintf("global.%s is not supported by vmagent and is ignored", gk))
+				}
+				return false
+			})
+		case k == "scrape_configs" && v.Kind == yaml.SequenceNode:
+			jobs = v
 		}
 		return true
 	})
+	if convErr != nil {
+		return nil, nil, convErr
+	}
+	if jobs != nil {
+		unsupported := map[string]int{}
+		for _, job := range jobs.Content {
+			if job.Kind != yaml.MappingNode {
+				continue
+			}
+			var add []*yaml.Node
+			job.Content = filterMapping(job.Content, func(jk string, jv *yaml.Node) bool {
+				switch {
+				case unsupportedJob[jk]:
+					unsupported[jk]++
+					return false
+				case jk == "body_size_limit":
+					n, err := bodySizeNode(jv)
+					if err != nil {
+						convErr = fmt.Errorf("body_size_limit: %w", err)
+					} else if n != nil && !hasKey(job, "max_scrape_size") {
+						add = append(add, scalar("max_scrape_size"), n)
+					}
+					return false
+				case jk == "enable_compression":
+					if jv.Value == "false" {
+						add = append(add, scalar("disable_compression"), scalar("true"))
+					}
+					return false
+				}
+				return true
+			})
+			job.Content = append(job.Content, add...)
+			for _, vk := range sortedKeys(defaults) {
+				if !hasKey(job, vk) {
+					job.Content = append(job.Content, scalar(vk), defaults[vk])
+				}
+			}
+		}
+		if convErr != nil {
+			return nil, nil, convErr
+		}
+		for _, k := range sortedKeys(unsupported) {
+			notes = append(notes, fmt.Sprintf("scrape_configs: %s is not supported by vmagent and is ignored (%d jobs)", k, unsupported[k]))
+		}
+	}
 	var out bytes.Buffer
 	enc := yaml.NewEncoder(&out)
 	enc.SetIndent(2)
 	if err := enc.Encode(&doc); err != nil {
+		return nil, nil, err
+	}
+	return out.Bytes(), notes, nil
+}
+
+func scalar(v string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Value: v} }
+
+func hasKey(m *yaml.Node, k string) bool {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == k {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+var sizeRe = regexp.MustCompile(`^([0-9]+)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)?$`)
+
+// bodySizeNode converts a Prometheus size (base 2: 1MB = 1MiB) to a byte count
+// for vmagent's max_scrape_size (where MB would mean 10^6). 0 (no limit in
+// Prometheus) returns nil: vmagent then applies -promscrape.maxScrapeSize.
+func bodySizeNode(v *yaml.Node) (*yaml.Node, error) {
+	m := sizeRe.FindStringSubmatch(strings.TrimSpace(v.Value))
+	if m == nil {
+		return nil, fmt.Errorf("unsupported size %q", v.Value)
+	}
+	n, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
 		return nil, err
 	}
-	return out.Bytes(), nil
+	shift := map[string]uint{"": 0, "B": 0, "KB": 10, "KiB": 10, "MB": 20, "MiB": 20, "GB": 30, "GiB": 30, "TB": 40, "TiB": 40}[m[2]]
+	if n == 0 {
+		return nil, nil
+	}
+	return scalar(strconv.FormatUint(n<<shift, 10)), nil
 }
 
 func filterMapping(content []*yaml.Node, keep func(string, *yaml.Node) bool) []*yaml.Node {
@@ -94,27 +234,28 @@ type Options struct {
 	Interval time.Duration
 }
 
-// SyncOnce renders In to Out if the result changed. It returns whether Out changed.
-func SyncOnce(opts Options) (bool, error) {
+// SyncOnce renders In to Out if the result changed. It returns whether Out
+// changed, and notes about settings vmagent cannot apply.
+func SyncOnce(opts Options) (bool, []string, error) {
 	in, err := os.ReadFile(opts.In)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
-	out, err := Render(in, opts.Env)
+	out, notes, err := RenderReport(in, opts.Env)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	if cur, err := os.ReadFile(opts.Out); err == nil && bytes.Equal(cur, out) {
-		return false, nil
+		return false, notes, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(opts.Out), 0o755); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	tmp := opts.Out + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return true, os.Rename(tmp, opts.Out)
+	return true, notes, os.Rename(tmp, opts.Out)
 }
 
 // Run keeps Out in sync with In until ctx is cancelled. vmagent picks up
@@ -124,12 +265,15 @@ func Run(ctx context.Context, logger log.Logger, opts Options) error {
 		opts.Interval = 30 * time.Second
 	}
 	for {
-		changed, err := SyncOnce(opts)
+		changed, notes, err := SyncOnce(opts)
 		switch {
 		case err != nil:
 			level.Error(logger).Log("msg", "config sync failed", "err", err)
 		case changed:
 			level.Info(logger).Log("msg", "scrape config updated", "out", opts.Out)
+			for _, n := range notes {
+				level.Warn(logger).Log("msg", "scrape setting differs from Prometheus", "detail", n)
+			}
 		}
 		select {
 		case <-ctx.Done():

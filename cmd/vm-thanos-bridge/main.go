@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	_ "net/http/pprof" // profiling on the HTTP port, useful for memory measurements
+	httppprof "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -120,6 +120,24 @@ func main() {
 	}
 }
 
+// replicaOrdinal returns the StatefulSet ordinal (trailing "-N") of $POD_NAME or
+// the hostname, or 0.
+func replicaOrdinal() int {
+	name := os.Getenv("POD_NAME")
+	if name == "" {
+		name, _ = os.Hostname()
+	}
+	i := strings.LastIndexByte(name, '-')
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.Atoi(name[i+1:])
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
@@ -134,7 +152,8 @@ func cmdRun(args []string) error {
 		vmURL          = fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics single-node URL")
 		vmTimeout      = fs.Duration("vm.timeout", 30*time.Minute, "HTTP timeout for VictoriaMetrics requests (window exports can be long)")
 		grpcAddr       = fs.String("grpc.address", ":10901", "StoreAPI/InfoAPI listen address")
-		httpAddr       = fs.String("http.address", ":10902", "metrics/health/pprof listen address")
+		httpAddr       = fs.String("http.address", ":10902", "metrics/health listen address")
+		enablePprof    = fs.Bool("http.enable-pprof", false, "serve /debug/pprof on the HTTP address (unauthenticated)")
 		objFile        = fs.String("objstore.config-file", "", "Thanos objstore config file (empty disables shipping)")
 		objInline      = fs.String("objstore.config", "", "Thanos objstore config (inline YAML)")
 		retention      = fs.Duration("store.retention", 48*time.Hour, "VictoriaMetrics retention; the StoreAPI never serves older data")
@@ -144,10 +163,13 @@ func cmdRun(args []string) error {
 		sortBufferMB   = fs.Int("store.sort-buffer-mb", 64, "in-memory sort budget per Series() call before spilling (MiB)")
 		exportReduce   = fs.Bool("store.export-reduce-mem", false, "use reduce_mem_usage exports for Series() (flat VM memory, ~6x more data for live series)")
 		maxConcurrent  = fs.Int("store.max-concurrent-series", 4, "max concurrent Series() exports from VictoriaMetrics")
+		coalesceWait   = fs.Duration("store.coalesce-wait", 100*time.Millisecond, "how long the shards of a sharded query wait for each other to share one export")
 		handoffGrace   = fs.Duration("shipper.handoff-grace", 30*time.Minute, "keep serving a window via StoreAPI this long after its upload (Store Gateway sync + Query endpoint refresh)")
 		shipDir        = fs.String("shipper.dir", "/data/vmbridge", "working dir for block builds and shipper state (use a PVC)")
 		blockDuration  = fs.Duration("shipper.block-duration", 2*time.Hour, "block window size")
 		uploadDelay    = fs.Duration("shipper.upload-delay", 30*time.Minute, "wait after a window closes before building it")
+		stagger        = fs.Duration("shipper.stagger-per-ordinal", 0, "extra upload delay per replica ordinal (trailing -N of $POD_NAME or the hostname), so replicas don't build blocks at the same time")
+		maxBackoff     = fs.Duration("shipper.max-backoff", 30*time.Minute, "maximum retry backoff after failed windows or object storage errors")
 		backfill       = fs.Duration("shipper.initial-backfill", 0, "on first start, also ship windows this far back")
 		maxCatchUp     = fs.Duration("shipper.max-catch-up", 44*time.Hour, "never build windows older than this (keep below VM retention)")
 		shipInterval   = fs.Duration("shipper.interval", time.Minute, "how often to look for closed windows")
@@ -180,11 +202,13 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	extraDelay := time.Duration(replicaOrdinal()) * *stagger
 	if *storeTmpDir == "" {
 		*storeTmpDir = filepath.Join(*shipDir, "store-tmp")
 	}
 	storeOpts := store.Options{ExternalLabels: ext, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
-		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent}
+		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent,
+		CoalesceWait: *coalesceWait}
 
 	// Shipper (created first: the store's MinTime depends on what is shipped).
 	bkt, err := loadBucket(log.With(logger, "component", "objstore"), *objFile, *objInline)
@@ -196,21 +220,28 @@ func cmdRun(args []string) error {
 		level.Warn(logger).Log("msg", "no objstore config, shipping disabled (StoreAPI serves full retention)")
 		storeOpts.Window = 0
 	} else {
+		// A window must be built while VictoriaMetrics still has all of it.
+		if need := *maxCatchUp + *blockDuration + *uploadDelay + extraDelay; *maxCatchUp > 0 && need >= *retention {
+			return fmt.Errorf("--shipper.max-catch-up (%s) + block duration + upload delay (incl. stagger) = %s must stay below --store.retention (%s)",
+				*maxCatchUp, need, *retention)
+		}
 		sh, err = shipper.New(log.With(logger, "component", "shipper"), vmc, bkt, shipper.Options{
-			BlockDuration:   *blockDuration,
-			UploadDelay:     *uploadDelay,
-			InitialBackfill: *backfill,
-			MaxCatchUp:      *maxCatchUp,
-			Retention:       *retention,
-			HandoffGrace:    *handoffGrace,
-			ReplicaLabels:   replicaLabels,
-			Interval:        *shipInterval,
-			Dir:             *shipDir,
-			RunBufferBytes:  *runBufferMB << 20,
-			ExternalLabels:  ext,
-			ScanBucket:      *scanBucket,
-			ExportShards:    *exportShards,
-			SeriesPerShard:  *seriesPerShard,
+			BlockDuration:    *blockDuration,
+			UploadDelay:      *uploadDelay,
+			ExtraUploadDelay: extraDelay,
+			MaxBackoff:       *maxBackoff,
+			InitialBackfill:  *backfill,
+			MaxCatchUp:       *maxCatchUp,
+			Retention:        *retention,
+			HandoffGrace:     *handoffGrace,
+			ReplicaLabels:    replicaLabels,
+			Interval:         *shipInterval,
+			Dir:              *shipDir,
+			RunBufferBytes:   *runBufferMB << 20,
+			ExternalLabels:   ext,
+			ScanBucket:       *scanBucket,
+			ExportShards:     *exportShards,
+			SeriesPerShard:   *seriesPerShard,
 		}, reg)
 		if err != nil {
 			return err
@@ -239,10 +270,17 @@ func cmdRun(args []string) error {
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(srv, hs)
 	go func() { errc <- srv.Serve(lis) }()
-	level.Info(logger).Log("msg", "StoreAPI listening", "addr", *grpcAddr, "external_labels", ext.String())
+	level.Info(logger).Log("msg", "StoreAPI listening", "addr", *grpcAddr, "external_labels", ext.String(), "extra_upload_delay", extraDelay)
 
 	// HTTP.
-	mux := http.DefaultServeMux // includes pprof
+	mux := http.NewServeMux()
+	if *enablePprof {
+		mux.HandleFunc("/debug/pprof/", httppprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", httppprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", httppprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", httppprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", httppprof.Trace)
+	}
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.HandleFunc("/-/healthy", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("OK\n")) })
 	mux.HandleFunc("/-/ready", func(w http.ResponseWriter, r *http.Request) {
@@ -303,8 +341,12 @@ func cmdPromConfigSync(args []string) error {
 		// Retry for a while: the operator may not have written the secret yet.
 		var err error
 		for i := 0; i < 60; i++ {
-			if _, err = promconfig.SyncOnce(opts); err == nil {
+			var notes []string
+			if _, notes, err = promconfig.SyncOnce(opts); err == nil {
 				level.Info(logger).Log("msg", "scrape config rendered", "out", *out)
+				for _, n := range notes {
+					level.Warn(logger).Log("msg", "scrape setting differs from Prometheus", "detail", n)
+				}
 				return nil
 			}
 			time.Sleep(2 * time.Second)

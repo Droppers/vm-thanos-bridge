@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const operatorConfig = `global:
@@ -63,20 +65,74 @@ func TestSyncOnceWritesOnlyOnChange(t *testing.T) {
 	in, out := filepath.Join(dir, "in.yaml"), filepath.Join(dir, "out", "scrape.yaml")
 	_ = os.WriteFile(in, []byte(operatorConfig), 0o644)
 	opts := Options{In: in, Out: out, Env: map[string]string{"SHARD": "0"}}
-	if changed, err := SyncOnce(opts); err != nil || !changed {
+	if changed, _, err := SyncOnce(opts); err != nil || !changed {
 		t.Fatalf("first sync: changed=%v err=%v", changed, err)
 	}
-	if changed, err := SyncOnce(opts); err != nil || changed {
+	if changed, _, err := SyncOnce(opts); err != nil || changed {
 		t.Fatalf("second sync should be a no-op: changed=%v err=%v", changed, err)
 	}
 	if _, err := os.Stat(out + ".tmp"); !os.IsNotExist(err) {
 		t.Fatal("temporary file left behind")
 	}
 	_ = os.WriteFile(in, []byte("{not: [yaml"), 0o644)
-	if _, err := SyncOnce(opts); err == nil {
+	if _, _, err := SyncOnce(opts); err == nil {
 		t.Fatal("invalid input must fail and keep the previous output")
 	}
 	if b, _ := os.ReadFile(out); !strings.Contains(string(b), "serviceMonitor/ns/app/0") {
 		t.Fatal("previous output must be kept on errors")
+	}
+}
+
+func TestGlobalScrapeDefaultsArePreserved(t *testing.T) {
+	in := `global:
+  scrape_interval: 30s
+  sample_limit: 50000
+  label_limit: 64
+  body_size_limit: 10MB
+  target_limit: 100
+  scrape_native_histograms: true
+  external_labels: {a: b}
+scrape_configs:
+- job_name: inherits
+  static_configs: [{targets: [a:1]}]
+- job_name: overrides
+  sample_limit: 10
+  body_size_limit: 1KB
+  track_timestamps_staleness: true
+  enable_compression: false
+  static_configs: [{targets: [b:1]}]
+`
+	out, notes, err := RenderReport([]byte(in), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Global        map[string]any   `yaml:"global"`
+		ScrapeConfigs []map[string]any `yaml:"scrape_configs"`
+	}
+	if err := yaml.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Global) != 1 || cfg.Global["scrape_interval"] != "30s" {
+		t.Fatalf("global must only keep scrape settings vmagent supports there: %v", cfg.Global)
+	}
+	inh, ovr := cfg.ScrapeConfigs[0], cfg.ScrapeConfigs[1]
+	if inh["sample_limit"] != 50000 || inh["label_limit"] != 64 || inh["max_scrape_size"] != 10485760 {
+		t.Fatalf("global defaults must be pushed into jobs (body_size_limit is base 2): %v", inh)
+	}
+	if ovr["sample_limit"] != 10 || ovr["max_scrape_size"] != 1024 || ovr["label_limit"] != 64 || ovr["disable_compression"] != true {
+		t.Fatalf("job settings must win over global defaults: %v", ovr)
+	}
+	if _, ok := ovr["track_timestamps_staleness"]; ok {
+		t.Fatal("unsupported job setting should be removed")
+	}
+	joined := strings.Join(notes, "\n")
+	for _, want := range []string{"global.target_limit", "global.scrape_native_histograms", "track_timestamps_staleness"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing note about %s:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "external_labels") {
+		t.Error("external_labels are dropped on purpose and must not be reported")
 	}
 }

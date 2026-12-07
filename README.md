@@ -125,19 +125,23 @@ A container image can be built with `make image` (see [Development](#development
 | `--label` | | External label `name=value`, repeatable |
 | `--replica-label` | `prometheus_replica` | External label(s) Thanos deduplicates on, repeatable |
 | `--grpc.address` | `:10901` | StoreAPI / InfoAPI / gRPC health |
-| `--http.address` | `:10902` | `/metrics`, `/-/healthy`, `/-/ready`, `/debug/pprof` |
+| `--http.address` | `:10902` | `/metrics`, `/-/healthy`, `/-/ready` |
+| `--http.enable-pprof` | `false` | Also serve `/debug/pprof` (unauthenticated) |
 | `--objstore.config-file` | | Thanos objstore configuration; shipping is disabled when empty |
 | `--objstore.config` | | Same, inline YAML |
 | `--store.retention` | `48h` | Oldest data the StoreAPI serves (VictoriaMetrics' retention) |
 | `--store.window` | `6h` | Serve at least this far back, plus everything not yet in the bucket; `0` serves the full retention |
 | `--store.max-samples` | `50000000` | Maximum samples per Series() call (`0` = unlimited) |
 | `--store.max-concurrent-series` | `4` | Concurrent Series() exports from VictoriaMetrics |
+| `--store.coalesce-wait` | `100ms` | How long the shards of a sharded query wait for each other to share one export |
 | `--store.sort-buffer-mb` | `64` | In-memory sort budget per Series() call before spilling |
 | `--store.tmp-dir` | `<shipper.dir>/store-tmp` | Spill directory for Series() sorting |
 | `--store.export-reduce-mem` | `false` | Always use `reduce_mem_usage` exports (by default only for selectors without an exact metric name) |
 | `--shipper.dir` | `/data/vmbridge` | Block builds and shipper state; use a persistent volume |
 | `--shipper.block-duration` | `2h` | Window (block) size |
 | `--shipper.upload-delay` | `30m` | Wait after a window closes before building it |
+| `--shipper.stagger-per-ordinal` | `0` | Extra upload delay per StatefulSet ordinal (trailing `-N` of `$POD_NAME`), so replicas don't build blocks at the same time |
+| `--shipper.max-backoff` | `30m` | Maximum retry backoff after failed windows or object storage errors |
 | `--shipper.max-catch-up` | `44h` | Never build windows older than this; keep below VictoriaMetrics' retention |
 | `--shipper.handoff-grace` | `30m` | Keep serving a window through the StoreAPI this long after its upload |
 | `--shipper.initial-backfill` | `0` | On first start, also ship windows this far back |
@@ -161,7 +165,8 @@ A container image can be built with `make image` (see [Development](#development
 
 | Metric | Description |
 |---|---|
-| `vmbridge_shipper_oldest_unshipped_window_age_seconds` | Age of the oldest closed window that is not in the bucket; alert on this well before `max-catch-up` |
+| `vmbridge_shipper_oldest_unshipped_window_age_seconds` | Time since the end of the oldest closed window whose data is not in the bucket; normally below upload delay + build time; alert well before `max-catch-up` |
+| `vmbridge_shipper_storeapi_window_start_timestamp_seconds` | Start of the oldest window the StoreAPI still serves because it is not yet reliably queryable from the bucket |
 | `vmbridge_shipper_windows_total{result}` | Windows by outcome: `uploaded`, `empty`, `covered`, `failed`, `abandoned`, `recovered` |
 | `vmbridge_shipper_pending_windows` | Closed windows waiting to be shipped |
 | `vmbridge_shipper_last_success_timestamp_seconds` | Time of the last successful upload |
@@ -171,7 +176,9 @@ A container image can be built with `make image` (see [Development](#development
 | `vmbridge_store_requests_total{method,result}` | StoreAPI requests |
 | `vmbridge_store_request_duration_seconds{method}` | StoreAPI latency |
 | `vmbridge_store_series_per_request`, `vmbridge_store_samples_per_request` | Series() result sizes |
-| `vmbridge_store_series_waiting` | Series() calls waiting for an export slot |
+| `vmbridge_store_series_waiting` | Exports waiting for an export slot |
+| `vmbridge_store_exports_total` | VictoriaMetrics exports run for Series() calls |
+| `vmbridge_store_coalesced_requests_total` | Series() calls served by a sibling shard's export |
 | `vmbridge_store_sort_spill_runs_total` | Sorted runs spilled to disk by Series() |
 | `vmbridge_store_merged_fragments_total` | Series fragments merged from `reduce_mem_usage` exports |
 
@@ -183,17 +190,26 @@ increase of `vmbridge_shipper_windows_total{result="abandoned"}`.
 ### Shipping guarantees
 
 * **At most one block per window and replica.** The block's ULID is persisted before the upload
-  starts. If an upload response is lost or the process crashes mid-upload, the window is reconciled
-  against the bucket on the next sync or start: a block with `meta.json` counts as shipped, anything
-  else is deleted as a partial upload and the window is rebuilt.
+  starts, and a failed upload is retried with the same block (same ULID, so the retry is idempotent).
+  Before a window is ever built again, an in-flight block is resolved against the bucket: a block with
+  `meta.json` counts as shipped, anything else is deleted as a partial upload. While the outcome is
+  unknown (the object storage cannot be reached), nothing is rebuilt.
+* **Backoff instead of busy retries.** Failed windows back off exponentially. An object storage error
+  pauses the shipper as a whole, so an outage neither rebuilds every pending window from VictoriaMetrics
+  over and over nor fills the disk with built blocks.
 * **No overlapping uploads.** On start the shipper scans the bucket. Only blocks of its own replica,
   or blocks the compactor produced from this stream (replica labels removed, or
-  `prometheus_replica="deduped"`), count as coverage, and a window must be covered completely. The
-  scan fails closed: unreadable metadata stops shipping instead of risking duplicates.
+  `prometheus_replica="deduped"`), count as coverage; blocks marked for deletion do not, and a window
+  must be covered completely. The scan fails closed: unreadable metadata or marker state stops
+  shipping instead of risking duplicates.
+* **Durable state.** The shipper state is written with fsync and copy-on-write (memory only advances
+  after a successful write). An unusable state file (corrupt, or from a newer version) is moved aside;
+  the shipper then recovers from the bucket scan.
 * **No silent gaps.** Windows that fall behind `--shipper.max-catch-up` are recorded as abandoned
   and counted; they stay queryable through the StoreAPI until VictoriaMetrics' retention removes them.
-* **Hand-off.** The StoreAPI keeps serving a window for `--shipper.handoff-grace` after its upload,
-  so Store Gateway can sync the block before the bridge stops advertising it.
+* **Hand-off.** The StoreAPI keeps serving a window for `--shipper.handoff-grace` after its upload (or
+  after the creation of the block that covers it), so Store Gateway can sync the block before the
+  bridge stops advertising it.
 
 These properties are covered by failure-injection tests in `pkg/shipper`.
 
@@ -205,6 +221,12 @@ not safe: for stores without sharding support, Thanos applies the shard filter o
 responses and passes batched responses (`SeriesBatch`) through unfiltered (`pkg/store/proxy_merge.go`
 as of v0.42.5), so every shard would receive all series. The hash is the one from Thanos'
 `storepb.ShardMatcher`; `make shardcheck` compares both implementations on random inputs.
+
+Query Frontend sends the shards of a query at the same time, and without coordination each shard
+would export every matching series from VictoriaMetrics and discard the others' share. The bridge
+therefore lets the shards of one query share a single export: the first shard waits up to
+`--store.coalesce-wait` for its siblings, and the export routes every series to its shard. Each
+request keeps its own sort buffer, sample limit and cancellation.
 
 ### Memory
 

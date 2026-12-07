@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,15 +32,18 @@ import (
 
 const hour = int64(time.Hour / time.Millisecond)
 
-// fakeVM serves one series with a sample every 30s for any requested range.
-func fakeVM(t *testing.T) *vm.Client {
+// fakeVM serves one series with a sample every 30s for any requested range and
+// counts export requests (one per block build with a single export shard).
+func fakeVM(t *testing.T) (*vm.Client, *atomic.Int64) {
 	t.Helper()
+	var exports atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		switch r.URL.Path {
 		case "/api/v1/series/count":
 			_, _ = io.WriteString(w, `{"status":"success","data":[10]}`)
 		case "/api/v1/export":
+			exports.Add(1)
 			start, _ := strconv.ParseFloat(r.Form.Get("start"), 64)
 			end, _ := strconv.ParseFloat(r.Form.Get("end"), 64)
 			var ts, vs []string
@@ -61,10 +65,10 @@ func fakeVM(t *testing.T) *vm.Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c
+	return c, &exports
 }
 
-// faultyBucket injects failures into uploads.
+// faultyBucket injects failures.
 type faultyBucket struct {
 	objstore.Bucket
 	mu sync.Mutex
@@ -72,6 +76,10 @@ type faultyBucket struct {
 	lostMetaResponses int
 	// failChunkUploads: number of chunk uploads that fail (not stored).
 	failChunkUploads int
+	// failExists: number of Exists calls that fail.
+	failExists int
+	// uploads counts upload attempts of meta.json/chunks.
+	chunkUploads int
 }
 
 func (b *faultyBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
@@ -84,12 +92,28 @@ func (b *faultyBucket) Upload(ctx context.Context, name string, r io.Reader, opt
 		}
 		return errors.New("connection reset (response lost)")
 	}
-	if strings.Contains(name, "/chunks/") && b.failChunkUploads > 0 {
-		b.failChunkUploads--
-		return errors.New("injected chunk upload failure")
+	if strings.Contains(name, "/chunks/") {
+		b.chunkUploads++
+		if b.failChunkUploads > 0 {
+			b.failChunkUploads--
+			return errors.New("injected chunk upload failure")
+		}
 	}
 	return b.Bucket.Upload(ctx, name, r, opts...)
 }
+
+func (b *faultyBucket) Exists(ctx context.Context, name string) (bool, error) {
+	b.mu.Lock()
+	if b.failExists > 0 {
+		b.failExists--
+		b.mu.Unlock()
+		return false, errors.New("injected exists failure")
+	}
+	b.mu.Unlock()
+	return b.Bucket.Exists(ctx, name)
+}
+
+func (b *faultyBucket) set(fn func()) { b.mu.Lock(); fn(); b.mu.Unlock() }
 
 type clock struct{ t time.Time }
 
@@ -97,19 +121,23 @@ func (c *clock) now() time.Time { return c.t }
 
 var ext = labels.FromStrings("prometheus_replica", "vmx-0")
 
-func newShipper(t *testing.T, dir string, bkt objstore.Bucket, c *clock) (*Shipper, *prometheus.Registry) {
+func newShipper(t *testing.T, dir string, bkt objstore.Bucket, c *clock, mods ...func(*Options)) (*Shipper, *atomic.Int64) {
 	t.Helper()
-	reg := prometheus.NewRegistry()
-	s, err := New(log.NewNopLogger(), fakeVM(t), bkt, Options{
+	vmc, exports := fakeVM(t)
+	opts := Options{
 		BlockDuration: 2 * time.Hour, UploadDelay: 30 * time.Minute, MaxCatchUp: 44 * time.Hour,
 		Retention: 48 * time.Hour, HandoffGrace: 30 * time.Minute, InitialBackfill: 6 * time.Hour,
 		Interval: time.Minute, Dir: dir, ExternalLabels: ext, ReplicaLabels: []string{"prometheus_replica"},
 		ScanBucket: true, Now: c.now,
-	}, reg)
+	}
+	for _, m := range mods {
+		m(&opts)
+	}
+	s, err := New(log.NewNopLogger(), vmc, bkt, opts, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, reg
+	return s, exports
 }
 
 // blocks returns complete blocks (meta.json present) per window start.
@@ -134,102 +162,186 @@ func blocks(t *testing.T, bkt objstore.Bucket) map[int64][]string {
 	return out
 }
 
+func assertOneBlockPerWindow(t *testing.T, bkt objstore.Bucket, want int) {
+	t.Helper()
+	got := blocks(t, bkt)
+	if len(got) != want {
+		t.Fatalf("want %d windows in the bucket, got %d: %v", want, len(got), got)
+	}
+	for w, ids := range got {
+		if len(ids) != 1 {
+			t.Fatalf("window %s has %d blocks: %v", time.UnixMilli(w).UTC(), len(ids), ids)
+		}
+	}
+}
+
 func objects(t *testing.T, bkt objstore.Bucket, prefix string) int {
 	n := 0
 	_ = bkt.Iter(context.Background(), prefix, func(string) error { n++; return nil }, objstore.WithRecursiveIter())
 	return n
 }
 
-var t0 = time.Date(2026, 12, 7, 12, 40, 0, 0, time.UTC) // windows 06:00, 08:00, 10:00 are shippable
+func prepare(t *testing.T, s *Shipper) {
+	t.Helper()
+	if err := s.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var (
+	t0  = time.Date(2026, 12, 7, 12, 40, 0, 0, time.UTC) // windows 06:00, 08:00, 10:00 are shippable
+	w06 = time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC).UnixMilli()
+	w08 = w06 + 2*hour
+	w10 = w06 + 4*hour
+)
 
 func TestShipsEachClosedWindowOnce(t *testing.T) {
 	bkt := objstore.NewInMemBucket()
-	c := &clock{t0}
-	s, _ := newShipper(t, t.TempDir(), bkt, c)
-	ctx := context.Background()
-	if err := s.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
+	s, exports := newShipper(t, t.TempDir(), bkt, &clock{t0})
+	prepare(t, s)
 	for i := 0; i < 3; i++ {
-		if err := s.Sync(ctx); err != nil {
+		if err := s.Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	got := blocks(t, bkt)
-	if len(got) != 3 {
-		t.Fatalf("want 3 windows, got %v", got)
-	}
-	for w, ids := range got {
-		if len(ids) != 1 {
-			t.Fatalf("window %s has %d blocks", time.UnixMilli(w).UTC(), len(ids))
-		}
+	assertOneBlockPerWindow(t, bkt, 3)
+	if exports.Load() != 3 {
+		t.Fatalf("want 3 window exports, got %d", exports.Load())
 	}
 }
 
 func TestLostUploadResponseDoesNotDuplicate(t *testing.T) {
 	bkt := &faultyBucket{Bucket: objstore.NewInMemBucket(), lostMetaResponses: 1}
-	c := &clock{t0}
-	s, reg := newShipper(t, t.TempDir(), bkt, c)
-	ctx := context.Background()
-	if err := s.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Sync(ctx); err != nil {
+	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
+	prepare(t, s)
+	if err := s.Sync(context.Background()); err != nil {
 		t.Fatalf("a lost response for a complete upload must not fail the window: %v", err)
 	}
-	_ = s.Sync(ctx)
-	for w, ids := range blocks(t, bkt) {
-		if len(ids) != 1 {
-			t.Fatalf("window %s has %d blocks after a lost response", time.UnixMilli(w).UTC(), len(ids))
-		}
-	}
+	assertOneBlockPerWindow(t, bkt, 3)
 	if got := testutil.ToFloat64(s.windows.WithLabelValues("uploaded")); got != 3 {
 		t.Fatalf("uploaded=%v", got)
 	}
-	_ = reg
 }
 
-func TestFailedUploadCleansPartialAndRetries(t *testing.T) {
+// Reviewer finding: a stored meta.json whose response is lost, followed by a
+// failed existence check, used to make the next sync build a second block.
+func TestUncertainUploadOutcomeIsResolvedBeforeRetry(t *testing.T) {
+	ctx := context.Background()
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			dir := t.TempDir()
+			bkt := &faultyBucket{Bucket: objstore.NewInMemBucket(), lostMetaResponses: 1, failExists: 1}
+			c := &clock{t0}
+			s, exports := newShipper(t, dir, bkt, c)
+			prepare(t, s)
+			if err := s.Sync(ctx); err == nil {
+				t.Fatal("expected the uncertain upload to fail the round")
+			}
+			if len(s.st.Inflight) != 1 {
+				t.Fatalf("in-flight entry must be kept while the outcome is unknown: %v", s.st.Inflight)
+			}
+			c.t = c.t.Add(5 * time.Minute)
+			if restart {
+				s, _ = newShipper(t, dir, bkt, c) // kept block is lost; must reconcile, not rebuild
+				// Sync without Prepare: the per-window path must resolve the entry itself.
+			}
+			if err := s.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertOneBlockPerWindow(t, bkt, 3)
+			if !restart && exports.Load() != 3 {
+				t.Fatalf("the kept block must be re-uploaded, not rebuilt: %d exports", exports.Load())
+			}
+			if len(s.st.Inflight) != 0 {
+				t.Fatalf("in-flight not cleared: %v", s.st.Inflight)
+			}
+		})
+	}
+}
+
+func TestFailedUploadRetriesSameBlock(t *testing.T) {
+	ctx := context.Background()
 	inner := objstore.NewInMemBucket()
 	bkt := &faultyBucket{Bucket: inner, failChunkUploads: 1}
 	c := &clock{t0}
-	s, _ := newShipper(t, t.TempDir(), bkt, c)
-	ctx := context.Background()
-	if err := s.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
+	s, exports := newShipper(t, t.TempDir(), bkt, c)
+	prepare(t, s)
 	if err := s.Sync(ctx); err == nil {
 		t.Fatal("expected the first window to fail")
 	}
-	// No objects of incomplete blocks may remain, and nothing is in flight.
+	if len(blocks(t, inner)) != 0 {
+		t.Fatal("a bucket error must stop the round; newer windows would fail the same way")
+	}
+	id := s.st.Inflight[key(w06)]
+	if id == "" {
+		t.Fatal("in-flight entry must be kept for the retry")
+	}
+	if err := s.Sync(ctx); err != nil || len(blocks(t, inner)) != 0 {
+		t.Fatalf("nothing may be built or uploaded during the object storage backoff: %v %v", err, blocks(t, inner))
+	}
+	c.t = c.t.Add(2 * time.Minute)
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertOneBlockPerWindow(t, inner, 3)
+	if got := blocks(t, inner)[w06][0]; got != id {
+		t.Fatalf("retry must upload the same block: got %s, want %s", got, id)
+	}
+	if exports.Load() != 3 {
+		t.Fatalf("no window may be rebuilt: %d exports", exports.Load())
+	}
 	complete := map[string]bool{}
 	for _, ids := range blocks(t, inner) {
-		for _, id := range ids {
-			complete[id] = true
-		}
-	}
-	if len(complete) != 2 {
-		t.Fatalf("the two other windows should have shipped, got %d", len(complete))
+		complete[ids[0]] = true
 	}
 	for name := range inner.Objects() {
 		if !complete[strings.SplitN(name, "/", 2)[0]] {
 			t.Fatalf("partial object left behind: %s", name)
 		}
 	}
-	if len(s.st.Inflight) != 0 {
-		t.Fatalf("in-flight not cleared: %v", s.st.Inflight)
+}
+
+func TestBucketOutageBacksOffWithoutRebuilding(t *testing.T) {
+	ctx := context.Background()
+	bkt := &faultyBucket{Bucket: objstore.NewInMemBucket(), failChunkUploads: 1 << 30}
+	c := &clock{t0}
+	s, exports := newShipper(t, t.TempDir(), bkt, c)
+	prepare(t, s)
+	var tries []int
+	for i := 0; i < 40; i++ { // 40 minutes of syncs, one per minute
+		_ = s.Sync(ctx)
+		bkt.mu.Lock()
+		tries = append(tries, bkt.chunkUploads)
+		bkt.mu.Unlock()
+		c.t = c.t.Add(time.Minute)
 	}
-	if err := s.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if exports.Load() != 1 {
+		t.Fatalf("only the oldest window may be built during an outage, got %d exports", exports.Load())
 	}
-	got := blocks(t, inner)
-	if len(got) != 3 {
-		t.Fatalf("want 3 windows after retry, got %d", len(got))
+	if n := tries[len(tries)-1]; n > 6 {
+		t.Fatalf("upload attempts must back off exponentially, got %d attempts in 40 minutes", n)
 	}
-	for _, ids := range got {
-		if len(ids) != 1 {
-			t.Fatal("duplicate blocks after retry")
+	if age := testutil.ToFloat64(s.oldestAge); age <= 0 {
+		t.Fatalf("oldest unshipped age must report the backlog, got %v", age)
+	}
+	bkt.set(func() { bkt.failChunkUploads = 0 })
+	c.t = c.t.Add(time.Hour)
+	for i := 0; i < 3; i++ {
+		if err := s.Sync(ctx); err != nil {
+			t.Fatal(err)
 		}
+	}
+	got := blocks(t, bkt)
+	for w, ids := range got {
+		if len(ids) != 1 {
+			t.Fatalf("window %s has %d blocks", time.UnixMilli(w).UTC(), len(ids))
+		}
+	}
+	if int(exports.Load()) != len(got) {
+		t.Fatalf("each window must be built exactly once: %d exports for %d windows", exports.Load(), len(got))
+	}
+	if age := testutil.ToFloat64(s.oldestAge); age > (30 * time.Minute).Seconds() {
+		t.Fatalf("after recovery only the window still within its upload delay may be pending, age %v", age)
 	}
 }
 
@@ -239,30 +351,25 @@ func TestCrashDuringUploadIsReconciled(t *testing.T) {
 	c := &clock{t0}
 	ctx := context.Background()
 
-	// A complete block uploaded right before the "crash", still marked in flight.
 	s1, _ := newShipper(t, dir, inner, c)
-	if err := s1.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
+	prepare(t, s1)
 	if err := s1.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	w := floorTo(t0.UnixMilli()-30*60*1000-2*hour, 2*hour)
-	_, id := s1.WindowStatus(w)
+	_, id := s1.WindowStatus(w10)
 	// Simulate: state saved with the ULID in flight, window not yet marked.
-	_ = s1.update(func() {
-		delete(s1.st.Windows, key(w))
-		s1.st.Inflight[key(w)] = id
+	_ = s1.update(func(st *state) {
+		delete(st.Windows, key(w10))
+		st.Inflight[key(w10)] = id
 	})
-	// And an unrelated partial upload in flight for another window.
+	// And a partial upload in flight for another window, whose complete block is gone.
 	partial := ulid.MustNew(ulid.Now(), rand.Reader).String()
 	_ = inner.Upload(ctx, partial+"/index", bytes.NewReader([]byte("x")))
-	w2 := w - 2*hour
-	_ = s1.update(func() {
-		delete(s1.st.Windows, key(w2))
-		s1.st.Inflight[key(w2)] = partial
+	_ = s1.update(func(st *state) {
+		delete(st.Windows, key(w08))
+		st.Inflight[key(w08)] = partial
 	})
-	for _, id := range blocks(t, inner)[w2] { // remove w2's complete block so it must be re-shipped
+	for _, id := range blocks(t, inner)[w08] {
 		_ = inner.Delete(ctx, id+"/meta.json")
 	}
 	// Leftover local block dir from the crash.
@@ -270,10 +377,8 @@ func TestCrashDuringUploadIsReconciled(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(orphan, "chunks"), 0o755)
 
 	s2, _ := newShipper(t, dir, inner, c) // restart
-	if err := s2.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if st, got := s2.WindowStatus(w); st != statusUploaded || got != id {
+	prepare(t, s2)
+	if st, got := s2.WindowStatus(w10); st != statusUploaded || got != id {
 		t.Fatalf("complete in-flight block not recovered: %s %s", st, got)
 	}
 	if objects(t, inner, partial+"/") != 0 {
@@ -285,89 +390,180 @@ func TestCrashDuringUploadIsReconciled(t *testing.T) {
 	if err := s2.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(blocks(t, inner)[w]) != 1 || len(blocks(t, inner)[w2]) != 1 {
+	if len(blocks(t, inner)[w10]) != 1 || len(blocks(t, inner)[w08]) != 1 {
 		t.Fatalf("want exactly one block per window: %v", blocks(t, inner))
 	}
 }
 
-func uploadMeta(t *testing.T, bkt objstore.Bucket, l map[string]string, mint, maxt int64, raw string) {
+// uploadMeta stores a meta.json for a block created at the given time.
+func uploadMeta(t *testing.T, bkt objstore.Bucket, l map[string]string, mint, maxt int64, created time.Time, raw string) string {
 	t.Helper()
-	id := ulid.MustNew(ulid.Now(), rand.Reader).String()
+	id := ulid.MustNew(ulid.Timestamp(created), rand.Reader).String()
 	body := raw
 	if body == "" {
-		body = fmt.Sprintf(`{"ulid":%q,"minTime":%d,"maxTime":%d,"version":1,"compaction":{"level":3},"thanos":{"version":1,"labels":%s,"downsample":{"resolution":0},"source":"compactor"}}`,
-			id, mint, maxt, mustJSON(l))
+		var parts []string
+		for k, v := range l {
+			parts = append(parts, fmt.Sprintf("%q:%q", k, v))
+		}
+		body = fmt.Sprintf(`{"ulid":%q,"minTime":%d,"maxTime":%d,"version":1,"compaction":{"level":3},"thanos":{"version":1,"labels":{%s},"downsample":{"resolution":0},"source":"compactor"}}`,
+			id, mint, maxt, strings.Join(parts, ","))
 	}
 	if err := bkt.Upload(context.Background(), id+"/meta.json", strings.NewReader(body)); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func mustJSON(m map[string]string) string {
-	var parts []string
-	for k, v := range m {
-		parts = append(parts, fmt.Sprintf("%q:%q", k, v))
-	}
-	return "{" + strings.Join(parts, ",") + "}"
+	return id
 }
 
 func TestBucketScanIsReplicaAwareAndRequiresFullCoverage(t *testing.T) {
 	ctx := context.Background()
-	w06 := time.Date(2026, 12, 7, 6, 0, 0, 0, time.UTC).UnixMilli()
+	old := t0.Add(-3 * time.Hour)
 	bkt := objstore.NewInMemBucket()
 	// Compacted + deduplicated blocks covering 06:00-08:00: Thanos sets prometheus_replica="deduped"
 	// when no other external label is left (first hour), or removes it (second hour).
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "deduped"}, w06, w06+hour, "")
-	uploadMeta(t, bkt, map[string]string{}, w06+hour, w06+2*hour, "")
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "deduped"}, w06, w06+hour, old, "")
+	uploadMeta(t, bkt, map[string]string{}, w06+hour, w08, old, "")
 	// Other replica's raw block for 08:00-10:00: does not cover our data.
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-1"}, w06+2*hour, w06+4*hour, "")
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-1"}, w08, w10, old, "")
 	// Our own block covering only half of 10:00-12:00.
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w06+4*hour, w06+5*hour, "")
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w10, w10+hour, old, "")
 
 	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
-	if err := s.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
+	prepare(t, s)
 	if err := s.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
 		w    int64
 		want string
-	}{{w06, statusCovered}, {w06 + 2*hour, statusUploaded}, {w06 + 4*hour, statusUploaded}} {
+	}{{w06, statusCovered}, {w08, statusUploaded}, {w10, statusUploaded}} {
 		if st, _ := s.WindowStatus(c.w); st != c.want {
 			t.Errorf("window %s: status %q, want %q", time.UnixMilli(c.w).UTC(), st, c.want)
 		}
 	}
 
 	// Unreadable metadata: fail closed.
-	uploadMeta(t, bkt, nil, 0, 0, "{not json")
+	uploadMeta(t, bkt, nil, 0, 0, old, "{not json")
 	s2, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
 	if err := s2.Prepare(ctx); err == nil {
 		t.Fatal("expected the scan to fail on unreadable meta.json")
 	}
 }
 
+func TestBucketScanIgnoresBlocksMarkedForDeletion(t *testing.T) {
+	ctx := context.Background()
+	bkt := &faultyBucket{Bucket: objstore.NewInMemBucket()}
+	id := uploadMeta(t, bkt.Bucket, map[string]string{"prometheus_replica": "vmx-0"}, w06, w08, t0.Add(-3*time.Hour), "")
+	_ = bkt.Bucket.Upload(ctx, id+"/"+blockbuilder.DeletionMarkFilename, strings.NewReader(`{"id":"x","deletion_time":1,"version":1}`))
+	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
+	prepare(t, s)
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := s.WindowStatus(w06); st != statusUploaded {
+		t.Fatalf("a block marked for deletion must not count as coverage, status %q", st)
+	}
+	// Marker state that cannot be read fails the scan.
+	bkt.set(func() { bkt.failExists = 1 })
+	s2, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
+	if err := s2.Prepare(ctx); err == nil {
+		t.Fatal("expected the scan to fail when the deletion marker cannot be checked")
+	}
+}
+
+func TestCoveredWindowWaitsForHandoffGrace(t *testing.T) {
+	ctx := context.Background()
+	bkt := objstore.NewInMemBucket()
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w06, w08, t0.Add(-3*time.Hour), "")   // long loaded
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w08, w10, t0.Add(-5*time.Minute), "") // just uploaded
+	c := &clock{t0}
+	s, _ := newShipper(t, t.TempDir(), bkt, c)
+	prepare(t, s)
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.OldestUnshipped(); got != w08 {
+		t.Fatalf("a freshly covered window must still be served, oldest unshipped %s", time.UnixMilli(got).UTC())
+	}
+	c.t = t0.Add(31 * time.Minute)
+	if got := s.OldestUnshipped(); got != w10+2*hour {
+		t.Fatalf("after the grace period everything is handed off, got %s", time.UnixMilli(got).UTC())
+	}
+}
+
+func TestUnusableStateIsMovedAside(t *testing.T) {
+	ctx := context.Background()
+	for name, content := range map[string]string{"corrupt": "{not json", "newer": `{"version":99,"floor":1,"windows":{}}`} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			bkt := objstore.NewInMemBucket()
+			c := &clock{t0}
+			s1, _ := newShipper(t, dir, bkt, c)
+			prepare(t, s1)
+			if err := s1.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "vmbridge-shipper.json"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c.t = t0.Add(time.Hour)
+			before := blocks(t, bkt)
+			s2, exports := newShipper(t, dir, bkt, c)
+			if m, _ := filepath.Glob(filepath.Join(dir, "vmbridge-shipper.json.unusable-*")); len(m) != 1 {
+				t.Fatalf("unusable state must be moved aside, found %v", m)
+			}
+			prepare(t, s2)
+			if err := s2.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// Recovery considers every window within max-catch-up: the ones already in the
+			// bucket are skipped (no duplicates), missing ones are shipped once.
+			after := blocks(t, bkt)
+			assertOneBlockPerWindow(t, bkt, len(after))
+			for w, ids := range before {
+				if after[w][0] != ids[0] {
+					t.Fatalf("window %s was rebuilt", time.UnixMilli(w).UTC())
+				}
+			}
+			if int(exports.Load()) != len(after)-len(before) {
+				t.Fatalf("only missing windows may be built: %d exports for %d new windows", exports.Load(), len(after)-len(before))
+			}
+		})
+	}
+}
+
+func TestStaggeredUploadDelay(t *testing.T) {
+	bkt := objstore.NewInMemBucket()
+	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0}, func(o *Options) { o.ExtraUploadDelay = 30 * time.Minute })
+	prepare(t, s)
+	if err := s.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// 10:00-12:00 closed at 12:00 is due at 13:00 with the extra delay; t0 is 12:40.
+	assertOneBlockPerWindow(t, bkt, 2)
+}
+
 func TestCatchUpCutoffAndHandoffGrace(t *testing.T) {
 	ctx := context.Background()
 	bkt := objstore.NewInMemBucket()
 	c := &clock{t0}
-	dir := t.TempDir()
-	s, _ := newShipper(t, dir, bkt, c)
-	if err := s.Prepare(ctx); err != nil {
-		t.Fatal(err)
-	}
+	s, _ := newShipper(t, t.TempDir(), bkt, c)
+	prepare(t, s)
 	if err := s.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
-	last := floorTo(t0.UnixMilli()-30*60*1000-2*hour, 2*hour)
-
-	// Just uploaded: the StoreAPI must keep serving it during the hand-off grace.
-	if got := s.OldestUnshipped(); got > floorTo(t0.UnixMilli()-6*hour, 2*hour) {
-		t.Fatalf("recently uploaded windows must still count as unshipped, got %s", time.UnixMilli(got).UTC())
+	// Just uploaded: the StoreAPI must keep serving it during the hand-off grace,
+	// but the data is in the bucket, so nothing counts as unshipped.
+	if got := s.OldestUnshipped(); got != w06 {
+		t.Fatalf("recently uploaded windows must still be served, got %s", time.UnixMilli(got).UTC())
+	}
+	if age := testutil.ToFloat64(s.oldestAge); age != 0 {
+		t.Fatalf("uploaded windows are in the bucket, oldest unshipped age should be 0, got %v", age)
+	}
+	if got := testutil.ToFloat64(s.storeStart); got != float64(w06)/1000 {
+		t.Fatalf("storeapi window start gauge %v", got)
 	}
 	c.t = t0.Add(31 * time.Minute)
-	if got := s.OldestUnshipped(); got != last+2*hour {
+	if got := s.OldestUnshipped(); got != w10+2*hour {
 		t.Fatalf("after the grace period the oldest unshipped window should be the open one, got %s", time.UnixMilli(got).UTC())
 	}
 
@@ -385,5 +581,27 @@ func TestCatchUpCutoffAndHandoffGrace(t *testing.T) {
 	}
 	if oldest < c.t.UnixMilli()-48*hour-2*hour {
 		t.Fatal("must not reach beyond VM retention")
+	}
+	if age := testutil.ToFloat64(s.oldestAge); age <= 0 {
+		t.Fatal("abandoned windows are missing from the bucket and must show up in the age gauge")
+	}
+}
+
+func TestStateWriteIsDurableAndAtomic(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := newShipper(t, dir, objstore.NewInMemBucket(), &clock{t0})
+	if err := s.update(func(st *state) { st.Floor = 42 }); err != nil {
+		t.Fatal(err)
+	}
+	// A failing write must not advance the in-memory state.
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o755)
+	if err := s.update(func(st *state) { st.Floor = 43 }); err == nil {
+		t.Skip("directory permissions not enforced (running as root?)")
+	}
+	if s.st.Floor != 42 {
+		t.Fatalf("in-memory state advanced despite the failed write: floor %d", s.st.Floor)
 	}
 }

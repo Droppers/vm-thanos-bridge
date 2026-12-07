@@ -28,6 +28,9 @@ const (
 	ChunksDirname = "chunks"
 	IndexFilename = "index"
 	MetaFilename  = "meta.json"
+	// DeletionMarkFilename marks a block the compactor is about to delete
+	// (Thanos' deletion-mark.json).
+	DeletionMarkFilename = "deletion-mark.json"
 )
 
 // Meta is a TSDB block meta.json with the Thanos section.

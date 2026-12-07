@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +51,10 @@ type Options struct {
 	// MaxConcurrentSeries bounds concurrent Series() exports from VictoriaMetrics
 	// (protects vmsingle's memory from concurrent broad queries). 0 = 4.
 	MaxConcurrentSeries int
+	// CoalesceWait is how long the first shard of a vertically sharded query
+	// waits for its sibling shards before exporting (the export starts as soon
+	// as all shards arrived). 0 = 100ms.
+	CoalesceWait time.Duration
 	// TmpDir receives sorted spill runs for large Series() results (results must be
 	// streamed sorted by labels; VictoriaMetrics returns them unsorted).
 	TmpDir string
@@ -77,6 +83,11 @@ type Store struct {
 	spills    prometheus.Counter
 	fragments prometheus.Counter
 	waiting   prometheus.Gauge
+	exports   prometheus.Counter
+	coalesced prometheus.Counter
+
+	gmu    sync.Mutex
+	groups map[exportKey]*exportGroup
 }
 
 var reqSeq atomic.Uint64
@@ -88,6 +99,9 @@ func New(c *vm.Client, opts Options, logger log.Logger, reg prometheus.Registere
 	}
 	if opts.MaxConcurrentSeries <= 0 {
 		opts.MaxConcurrentSeries = 4
+	}
+	if opts.CoalesceWait <= 0 {
+		opts.CoalesceWait = 100 * time.Millisecond
 	}
 	_ = os.RemoveAll(opts.TmpDir) // leftovers of requests interrupted by a restart
 	f := promauto.With(reg)
@@ -118,8 +132,15 @@ func New(c *vm.Client, opts Options, logger log.Logger, reg prometheus.Registere
 			Name: "vmbridge_store_merged_fragments_total", Help: "Series fragments (reduce_mem_usage exports) merged by Series() calls.",
 		}),
 		waiting: f.NewGauge(prometheus.GaugeOpts{
-			Name: "vmbridge_store_series_waiting", Help: "Series() calls waiting for an export slot.",
+			Name: "vmbridge_store_series_waiting", Help: "Exports waiting for an export slot.",
 		}),
+		exports: f.NewCounter(prometheus.CounterOpts{
+			Name: "vmbridge_store_exports_total", Help: "VictoriaMetrics exports (or series lookups) run for Series() calls.",
+		}),
+		coalesced: f.NewCounter(prometheus.CounterOpts{
+			Name: "vmbridge_store_coalesced_requests_total", Help: "Series() calls served by the export of a sibling shard request.",
+		}),
+		groups: map[exportKey]*exportGroup{},
 	}
 }
 
@@ -242,6 +263,10 @@ func hasExactName(ms []*labels.Matcher) bool {
 
 // Series implements StoreServer. Results go through an external sort (bounded
 // memory, spills to TmpDir) and are streamed in label order.
+//
+// The shards of a vertically sharded query (Thanos Query Frontend sends them at
+// the same time) share one VictoriaMetrics export: without that, every shard
+// would export all matching series and discard the others' share.
 func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServer) (err error) {
 	start := time.Now()
 	defer func() { s.observe("series", start, err) }()
@@ -257,24 +282,10 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	if len(matchers) == 0 {
 		return status.Error(codes.InvalidArgument, "no matchers specified (excluding external labels)")
 	}
-
-	availableMin, _ := s.timestamps()
-	mint, maxt := max(r.GetMinTime(), availableMin), r.GetMaxTime()
-	if mint > maxt {
+	if availableMin, _ := s.timestamps(); max(r.GetMinTime(), availableMin) > r.GetMaxTime() {
 		return nil
 	}
 	selector := vm.Selector(matchers)
-
-	// Bound concurrent exports: each one costs VictoriaMetrics memory.
-	s.waiting.Inc()
-	select {
-	case s.sem <- struct{}{}:
-		s.waiting.Dec()
-	case <-ctx.Done():
-		s.waiting.Dec()
-		return status.FromContextError(ctx.Err()).Err()
-	}
-	defer func() { <-s.sem }()
 
 	dir := filepath.Join(s.opts.TmpDir, fmt.Sprintf("series-%d-%d", time.Now().UnixNano(), reqSeq.Add(1)))
 	sorter := extsort.New(dir, s.opts.SortBufferBytes, false)
@@ -282,56 +293,32 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 
 	// Vertical sharding: hash the labels as sent (external labels added,
 	// replica labels removed), like Thanos' proxy would.
-	var shardM *shard.Matcher
-	if si := r.GetShardInfo(); si != nil {
-		shardM = shard.New(si.GetBy(), si.GetLabels(), si.GetTotalShards(), si.GetShardIndex())
+	si := r.GetShardInfo()
+	k := &sink{sorter: sorter, maxSamples: s.opts.MaxSamplesPerRequest}
+	if si != nil {
+		k.shard = shard.New(si.GetBy(), si.GetLabels(), si.GetTotalShards(), si.GetShardIndex())
 	}
-
-	if r.GetSkipChunks() {
-		vmLimit := int(r.GetLimit())
-		if shardM != nil {
-			vmLimit = 0 // VM's limit would apply before the shard filter
-		}
-		lsets, err := s.vm.SeriesLabels(ctx, []string{selector}, mint, maxt, vmLimit)
-		if err != nil {
-			return status.Error(codes.Unavailable, err.Error())
-		}
-		for _, l := range lsets {
-			out := withExternal(l, s.opts.ExternalLabels, r.GetWithoutReplicaLabels())
-			if !shardM.Matches(out) {
-				continue
-			}
-			if err := sorter.Add(extsort.Record{Labels: out}); err != nil {
-				return status.Error(codes.Internal, err.Error())
-			}
-		}
-	} else {
-		export := s.vm.Export // one line per series (VictoriaMetrics groups them in memory)
-		if s.opts.ExportReduceMem || !hasExactName(matchers) {
-			export = s.vm.ExportFragments // flat VM memory; fragments are merged by the sorter
-		}
-		var total int64
-		err := export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
-			out := withExternal(vs.Labels, s.opts.ExternalLabels, r.GetWithoutReplicaLabels())
-			if !shardM.Matches(out) {
-				return nil
-			}
-			total += int64(len(vs.Timestamps))
-			if s.opts.MaxSamplesPerRequest > 0 && total > s.opts.MaxSamplesPerRequest {
-				return status.Errorf(codes.ResourceExhausted, "query would return more than %d samples", s.opts.MaxSamplesPerRequest)
-			}
-			return sorter.Add(extsort.Record{
-				Labels: out,
-				Chunks: xorchunk.Encode(nil, vs.Timestamps, vs.Values, xorchunk.MaxSamplesPerChunk),
-			})
-		})
-		if err != nil {
-			if _, ok := status.FromError(err); ok {
-				return err
-			}
-			return status.Error(codes.Unavailable, err.Error())
-		}
-		s.samples.Observe(float64(total))
+	g, leader := s.join(r, selector, k, si != nil && si.GetTotalShards() > 1)
+	if leader {
+		go s.runGroup(g, r, selector, matchers)
+	}
+	select {
+	case <-g.done:
+	case <-ctx.Done():
+		k.leave() // the exporter stops writing to our sorter before Close
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	k.mu.Lock()
+	kerr, samples := k.err, k.samples
+	k.mu.Unlock()
+	if kerr != nil {
+		return kerr
+	}
+	if g.err != nil {
+		return g.err
+	}
+	if !r.GetSkipChunks() {
+		s.samples.Observe(float64(samples))
 	}
 
 	// ProxyStore merges per-store streams and requires them to be sorted.
@@ -379,6 +366,217 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	s.series.Observe(float64(sent))
 	s.spills.Add(float64(sorter.Runs()))
 	s.fragments.Add(float64(sorter.Fragments))
+	return nil
+}
+
+// exportKey identifies Series() calls that can share one export: the shards of
+// one vertically sharded query.
+type exportKey struct {
+	selector    string
+	minT, maxT  int64 // as requested, before clamping to what is available
+	skipChunks  bool
+	without     string
+	by          bool
+	shardLabels string
+	totalShards int64
+}
+
+// sink receives the series of one Series() call.
+type sink struct {
+	shard      *shard.Matcher // nil = all series
+	sorter     *extsort.Sorter
+	maxSamples int64
+	group      *exportGroup
+
+	mu      sync.Mutex
+	gone    bool  // the request went away
+	err     error // request-specific failure, e.g. the sample limit
+	samples int64
+}
+
+// add is called by the exporting goroutine only.
+func (k *sink) add(rec extsort.Record, samples int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.gone || k.err != nil {
+		return
+	}
+	k.samples += int64(samples)
+	if k.maxSamples > 0 && k.samples > k.maxSamples {
+		k.failLocked(status.Errorf(codes.ResourceExhausted, "query would return more than %d samples", k.maxSamples))
+		return
+	}
+	if err := k.sorter.Add(rec); err != nil {
+		k.failLocked(status.Error(codes.Internal, err.Error()))
+	}
+}
+
+func (k *sink) failLocked(err error) {
+	k.err = err
+	k.group.release()
+}
+
+// leave is called by the request goroutine when it gives up. Afterwards the
+// exporter no longer touches the sink's sorter.
+func (k *sink) leave() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.gone && k.err == nil {
+		k.group.release()
+	}
+	k.gone = true
+}
+
+// exportGroup is one VictoriaMetrics export feeding one or more sinks.
+type exportGroup struct {
+	key      exportKey
+	expected int // sinks to wait for before starting
+	sinks    []*sink
+	full     chan struct{}
+	started  bool
+	done     chan struct{} // closed after err is set
+	err      error
+	ctx      context.Context // cancelled when no sink is interested anymore
+	cancel   context.CancelFunc
+	active   atomic.Int32
+}
+
+func (g *exportGroup) release() {
+	if g.active.Add(-1) == 0 {
+		g.cancel()
+	}
+}
+
+// join adds k to a pending group for the same query, or creates a new group
+// (leader == true: the caller must start runGroup).
+func (s *Store) join(r *thanospb.SeriesRequest, selector string, k *sink, shareable bool) (g *exportGroup, leader bool) {
+	key := exportKey{selector: selector, minT: r.GetMinTime(), maxT: r.GetMaxTime(), skipChunks: r.GetSkipChunks(),
+		without: strings.Join(r.GetWithoutReplicaLabels(), "\xff")}
+	expected := 1
+	if si := r.GetShardInfo(); shareable && si != nil {
+		key.by, key.shardLabels, key.totalShards = si.GetBy(), strings.Join(si.GetLabels(), "\xff"), si.GetTotalShards()
+		expected = int(si.GetTotalShards())
+	}
+	s.gmu.Lock()
+	defer s.gmu.Unlock()
+	if shareable {
+		if g := s.groups[key]; g != nil && !g.started && g.ctx.Err() == nil {
+			g.sinks = append(g.sinks, k)
+			k.group = g
+			g.active.Add(1)
+			if len(g.sinks) == g.expected {
+				close(g.full)
+			}
+			return g, false
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	g = &exportGroup{key: key, expected: expected, sinks: []*sink{k}, full: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel}
+	g.active.Store(1)
+	k.group = g
+	if expected <= 1 {
+		close(g.full)
+	} else {
+		s.groups[key] = g
+	}
+	return g, true
+}
+
+// runGroup waits for the sibling shards, then runs one export for all sinks.
+func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector string, matchers []*labels.Matcher) {
+	defer g.cancel()
+	timer := time.NewTimer(s.opts.CoalesceWait)
+	select {
+	case <-g.full:
+	case <-timer.C:
+	case <-g.ctx.Done():
+	}
+	timer.Stop()
+	s.gmu.Lock()
+	g.started = true
+	if s.groups[g.key] == g {
+		delete(s.groups, g.key)
+	}
+	sinks := slices.Clone(g.sinks)
+	s.gmu.Unlock()
+	defer close(g.done)
+
+	gone := status.Error(codes.Canceled, "all requests of this export went away")
+	if g.ctx.Err() != nil {
+		g.err = gone
+		return
+	}
+	// Bound concurrent exports: each one costs VictoriaMetrics memory.
+	s.waiting.Inc()
+	select {
+	case s.sem <- struct{}{}:
+		s.waiting.Dec()
+	case <-g.ctx.Done():
+		s.waiting.Dec()
+		g.err = gone
+		return
+	}
+	defer func() { <-s.sem }()
+	s.exports.Inc()
+	s.coalesced.Add(float64(len(sinks) - 1))
+
+	availableMin, _ := s.timestamps()
+	mint, maxt := max(r.GetMinTime(), availableMin), r.GetMaxTime()
+	if mint > maxt {
+		return
+	}
+	if err := s.fill(g.ctx, r, selector, matchers, mint, maxt, sinks); err != nil {
+		if g.ctx.Err() != nil {
+			err = gone
+		}
+		g.err = err
+	}
+}
+
+// fill runs one VictoriaMetrics export and routes each series to the sinks
+// whose shard it belongs to.
+func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector string, matchers []*labels.Matcher, mint, maxt int64, sinks []*sink) error {
+	without := r.GetWithoutReplicaLabels()
+	route := func(out labels.Labels, rec extsort.Record, samples int) {
+		for _, k := range sinks {
+			if k.shard.Matches(out) {
+				k.add(rec, samples)
+			}
+		}
+	}
+	if r.GetSkipChunks() {
+		vmLimit := int(r.GetLimit())
+		if len(sinks) > 1 || sinks[0].shard != nil {
+			vmLimit = 0 // VM's limit would apply before the shard filter
+		}
+		lsets, err := s.vm.SeriesLabels(ctx, []string{selector}, mint, maxt, vmLimit)
+		if err != nil {
+			return status.Error(codes.Unavailable, err.Error())
+		}
+		for _, l := range lsets {
+			out := withExternal(l, s.opts.ExternalLabels, without)
+			route(out, extsort.Record{Labels: out}, 0)
+		}
+		return nil
+	}
+	export := s.vm.Export // one line per series (VictoriaMetrics groups them in memory)
+	if s.opts.ExportReduceMem || !hasExactName(matchers) {
+		export = s.vm.ExportFragments // flat VM memory; fragments are merged by the sorter
+	}
+	err := export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
+		out := withExternal(vs.Labels, s.opts.ExternalLabels, without)
+		route(out, extsort.Record{
+			Labels: out,
+			Chunks: xorchunk.Encode(nil, vs.Timestamps, vs.Values, xorchunk.MaxSamplesPerChunk),
+		}, len(vs.Timestamps))
+		return nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			return err
+		}
+		return status.Error(codes.Unavailable, err.Error())
+	}
 	return nil
 }
 

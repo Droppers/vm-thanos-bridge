@@ -17,9 +17,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/Droppers/vm-thanos-bridge/pkg/shard"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
 	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
@@ -30,6 +33,13 @@ type fakeVM struct {
 	exports  []map[string]string // form values of export calls
 	series   []string            // export lines
 	labelVal string              // body for label values
+	delay    time.Duration       // per export line
+}
+
+func (f *fakeVM) exportCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.exports)
 }
 
 func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
@@ -40,7 +50,17 @@ func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
 			f.mu.Lock()
 			f.exports = append(f.exports, map[string]string{"match": r.Form.Get("match[]"), "reduce": r.Form.Get("reduce_mem_usage")})
 			f.mu.Unlock()
-			_, _ = io.WriteString(w, strings.Join(f.series, "\n")+"\n")
+			for _, l := range f.series {
+				_, _ = io.WriteString(w, l+"\n")
+				if f.delay > 0 {
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(f.delay):
+					}
+				}
+			}
 		case "/api/v1/label/job/values":
 			_, _ = io.WriteString(w, f.labelVal)
 		case "/api/v1/series":
@@ -51,7 +71,7 @@ func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
 	}
 }
 
-func setup(t *testing.T, f *fakeVM, sortBuffer int) (thanospb.StoreClient, thanospb.InfoClient) {
+func setup(t *testing.T, f *fakeVM, sortBuffer int, mods ...func(*Options)) (thanospb.StoreClient, thanospb.InfoClient) {
 	t.Helper()
 	vmSrv := httptest.NewServer(f.handler(t))
 	t.Cleanup(vmSrv.Close)
@@ -59,8 +79,12 @@ func setup(t *testing.T, f *fakeVM, sortBuffer int) (thanospb.StoreClient, thano
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := New(c, Options{ExternalLabels: labels.FromStrings("prometheus_replica", "vm-0"), Retention: 48 * time.Hour,
-		TmpDir: t.TempDir(), SortBufferBytes: sortBuffer}, log.NewNopLogger(), prometheus.NewRegistry())
+	opts := Options{ExternalLabels: labels.FromStrings("prometheus_replica", "vm-0"), Retention: 48 * time.Hour,
+		TmpDir: t.TempDir(), SortBufferBytes: sortBuffer, CoalesceWait: 20 * time.Millisecond}
+	for _, m := range mods {
+		m(&opts)
+	}
+	st := New(c, opts, log.NewNopLogger(), prometheus.NewRegistry())
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
@@ -283,6 +307,153 @@ func TestSeriesSharding(t *testing.T) {
 	for l, n := range seen {
 		if n != 1 {
 			t.Fatalf("%s returned by %d shards", l, n)
+		}
+	}
+}
+
+// shardRequests runs the shards of one query concurrently and returns the
+// series names per shard and errors per shard.
+func shardRequests(t *testing.T, sc thanospb.StoreClient, now int64, shards []int64, ctxs []context.Context) ([][]string, []error) {
+	t.Helper()
+	out := make([][]string, len(shards))
+	errs := make([]error, len(shards))
+	var wg sync.WaitGroup
+	for i, idx := range shards {
+		wg.Add(1)
+		go func(i int, idx int64) {
+			defer wg.Done()
+			ctx := context.Background()
+			if ctxs != nil && ctxs[i] != nil {
+				ctx = ctxs[i]
+			}
+			stream, err := sc.Series(ctx, &thanospb.SeriesRequest{MinTime: now - 3600_000, MaxTime: now, ResponseBatchSize: 64,
+				Matchers:  []*thanospb.LabelMatcher{{Type: thanospb.LabelMatcher_RE, Name: "job", Value: "job.*"}},
+				ShardInfo: &thanospb.ShardInfo{ShardIndex: idx, TotalShards: 4, By: true, Labels: []string{"job"}}})
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					return
+				}
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				for _, ser := range resp.GetBatch().GetSeries() {
+					out[i] = append(out[i], lstr(ser))
+				}
+				if ser := resp.GetSeries(); ser != nil {
+					out[i] = append(out[i], lstr(ser))
+				}
+			}
+		}(i, idx)
+	}
+	wg.Wait()
+	return out, errs
+}
+
+func shardFixture(n int) *fakeVM {
+	now := time.Now().UnixMilli()
+	f := &fakeVM{}
+	for i := 0; i < n; i++ {
+		f.series = append(f.series, line("m", fmt.Sprintf("job%d", i), "", []int64{now - 1000}))
+	}
+	return f
+}
+
+func TestShardedRequestsShareOneExport(t *testing.T) {
+	f := shardFixture(40)
+	sc, _ := setup(t, f, 0, func(o *Options) { o.CoalesceWait = 5 * time.Second }) // must start once all 4 arrived
+	start := time.Now()
+	out, errs := shardRequests(t, sc, time.Now().UnixMilli(), []int64{0, 1, 2, 3}, nil)
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("the export should start as soon as all shards arrived, not after the coalesce wait")
+	}
+	seen := map[string]int{}
+	for i, names := range out {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if len(names) == 0 || len(names) == 40 {
+			t.Fatalf("shard %d got %d of 40 series", i, len(names))
+		}
+		for _, n := range names {
+			seen[n]++
+		}
+	}
+	if len(seen) != 40 {
+		t.Fatalf("%d distinct series over all shards, want 40", len(seen))
+	}
+	for n, c := range seen {
+		if c != 1 {
+			t.Fatalf("%s returned by %d shards", n, c)
+		}
+	}
+	if got := f.exportCalls(); got != 1 {
+		t.Fatalf("4 shards of one query must share one export, got %d", got)
+	}
+}
+
+func TestCoalescingWithMissingShard(t *testing.T) {
+	f := shardFixture(40)
+	sc, _ := setup(t, f, 0)
+	out, errs := shardRequests(t, sc, time.Now().UnixMilli(), []int64{0, 1, 3}, nil) // shard 2 never comes
+	total := 0
+	for i := range out {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		total += len(out[i])
+	}
+	if got := f.exportCalls(); got != 1 {
+		t.Fatalf("want one shared export after the coalesce wait, got %d", got)
+	}
+	if total == 0 || total == 40 {
+		t.Fatalf("three shards should get part of the series, got %d", total)
+	}
+}
+
+func TestCancelledShardDoesNotAffectSiblings(t *testing.T) {
+	f := shardFixture(40)
+	f.delay = 10 * time.Millisecond // export takes ~400ms
+	sc, _ := setup(t, f, 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	out, errs := shardRequests(t, sc, time.Now().UnixMilli(), []int64{0, 1, 2, 3}, []context.Context{ctx, nil, nil, nil})
+	if status.Code(errs[0]) != codes.Canceled {
+		t.Fatalf("cancelled shard: %v", errs[0])
+	}
+	// The siblings must return exactly their own shard.
+	for i, idx := range []int64{1, 2, 3} {
+		if errs[i+1] != nil {
+			t.Fatal(errs[i+1])
+		}
+		m := shard.New(true, []string{"job"}, 4, idx)
+		want := 0
+		for j := 0; j < 40; j++ {
+			if m.Matches(labels.FromStrings("__name__", "m", "job", fmt.Sprintf("job%d", j), "prometheus_replica", "vm-0")) {
+				want++
+			}
+		}
+		if len(out[i+1]) != want {
+			t.Fatalf("shard %d: %d series, want %d", idx, len(out[i+1]), want)
+		}
+	}
+	if got := f.exportCalls(); got != 1 {
+		t.Fatalf("want one shared export, got %d", got)
+	}
+}
+
+func TestSampleLimitPerShard(t *testing.T) {
+	f := shardFixture(40)
+	sc, _ := setup(t, f, 0, func(o *Options) { o.MaxSamplesPerRequest = 2 })
+	_, errs := shardRequests(t, sc, time.Now().UnixMilli(), []int64{0, 1, 2, 3}, nil)
+	for i, err := range errs {
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("shard %d: want ResourceExhausted, got %v", i, err)
 		}
 	}
 }
