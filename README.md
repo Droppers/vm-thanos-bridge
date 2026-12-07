@@ -1,170 +1,279 @@
 # vm-thanos-bridge
 
-**Experimental.** Run VictoriaMetrics instead of Prometheus, and keep Thanos.
+A Thanos sidecar for VictoriaMetrics: run VictoriaMetrics instead of Prometheus, and keep
+Thanos for querying and long-term storage.
 
-`vm-thanos-bridge` plays the role the thanos-sidecar plays for Prometheus, but for a
-VictoriaMetrics single-node instance:
+> **Status:** experimental. The on-disk and on-the-wire formats it produces are the standard
+> Thanos/Prometheus ones, but the project is young; test it against your own setup first.
 
-* it serves recent data to Thanos Query over the **Thanos StoreAPI/InfoAPI**, and
-* it turns every closed 2h window into a **Thanos-compatible TSDB block** and uploads it to
-  object storage, where Thanos Store Gateway and Compactor (compaction, downsampling,
-  retention) take over.
+## Overview
 
-The idea: Prometheus' in-memory head is most of its memory, while VictoriaMetrics' open-source
-single-node version has no object-storage tier and no downsampling. Thanos already provides
-those. VictoriaMetrics (vmagent + vmsingle) handles scraping and short-term storage; Thanos
-remains the long-term store and the single PromQL query entry point. No Thanos Receive.
+`vm-thanos-bridge` runs next to a VictoriaMetrics single-node instance and does for it what the
+thanos-sidecar does for Prometheus:
+
+* **Serves recent data** to Thanos Query over the Thanos StoreAPI and InfoAPI.
+* **Ships blocks**: every closed time window (2h by default) is turned into a Thanos-compatible
+  TSDB block and uploaded to object storage, where Thanos Store Gateway and Compactor take over
+  (compaction, downsampling, retention).
+
+This combines the strengths of both systems. vmagent and vmsingle scrape and store recent data
+with a small memory footprint, without a Prometheus TSDB head. Thanos keeps providing object
+storage, downsampling, long retention, deduplication across replicas, and a single PromQL
+endpoint for Grafana and other clients. No Thanos Receive is needed.
 
 ```
  targets ──► vmagent ──► vmsingle (short retention, e.g. 2d)
-                            ▲ HTTP: /api/v1/export, /series, /labels (localhost)
+                            ▲  /api/v1/export, /api/v1/series, /api/v1/labels
                ┌────────────┴─────────────┐
                │ vm-thanos-bridge         │  external labels, e.g. prometheus_replica=<pod>
-               │  • StoreAPI + InfoAPI    │◄─── Thanos Query (PromQL, dedup) ◄── Grafana
-               │  • shipper: closed 2h    │
-               │    window → block upload │───► object storage ◄── Store Gateway, Compactor
+               │  • StoreAPI + InfoAPI    │◄─── Thanos Query ◄── Grafana
+               │  • block shipper         │───► object storage ◄── Store Gateway, Compactor
                └──────────────────────────┘
 ```
 
-Thanos Query evaluates PromQL itself: the bridge only returns raw samples (the StoreAPI has no
-notion of PromQL), so queries through Thanos keep PromQL semantics. VictoriaMetrics' query
-language (MetricsQL) is only involved where VictoriaMetrics evaluates queries itself, e.g.
-vmalert recording rules (see [Caveats](#caveats)).
+Queries keep full PromQL semantics: Thanos Query evaluates PromQL itself and only asks the
+bridge for raw samples, exactly as it does with a sidecar.
 
-## Features
+## How it works
 
-**StoreAPI / InfoAPI** (gRPC, `:10901`)
-* `Series`: label matchers are translated to a VictoriaMetrics series selector; matchers on
-  external labels are evaluated locally (like the sidecar). Samples come from `/api/v1/export`
-  (plain exports for exact `__name__` selectors, `reduce_mem_usage` for broad ones), are re-encoded
-  into XOR chunks (≤120 samples), get the external labels, and are streamed **sorted** through an
-  external sort with bounded memory (spills to disk). Staleness markers are preserved.
-* Without-replica-labels, response batching, `Limit`, and **server-side vertical query sharding**
-  (Thanos' hash, cross-checked against Thanos' implementation in `hack/shardcheck`).
-* `LabelNames` / `LabelValues` from `/api/v1/labels` and `/api/v1/label/<name>/values`.
-* Advertised time range: `now − store.window` (default 6h, like a sidecar serving only recent
-  data), extended back to the oldest window that is not reliably in the bucket yet, so a stalled
-  shipper never hides data. Never older than `store.retention`.
-* Concurrent exports are capped (each one costs vmsingle memory).
+### Serving recent data
 
-**Block shipper**
-* 2h windows aligned to the epoch (like Prometheus). A window is built once `end + upload-delay`
-  (30m) has passed; late samples within the delay are included.
-* Streaming block build with memory bounded by a run buffer, independent of the series count:
-  chunks are written as they arrive, `(labels, chunk refs)` records are sorted in spill runs and
-  k-way merged into the index. Window exports are split by metric-name hash for large instances.
-* `meta.json` with the Thanos section (external labels, resolution 0, source `vm-bridge`); upload
-  order chunks → index → meta.json, so Thanos never sees a partial block as complete.
-* Guarantees (see `pkg/shipper/shipper_test.go`, with failure injection):
-  * **at most one block per window and replica**: the block ULID is persisted before the upload;
-    lost upload responses and crashes are reconciled against the bucket (meta.json present →
-    shipped; otherwise the partial upload is deleted and the window rebuilt);
-  * the start-up bucket scan only counts blocks of this replica, or compactor output for the same
-    stream (replica labels removed, or `prometheus_replica="deduped"`), requires full coverage of a
-    window, and **fails closed** on unreadable metadata;
-  * windows that fall behind `shipper.max-catch-up` are recorded as abandoned and counted, never
-    silently skipped; they stay queryable through the StoreAPI until VictoriaMetrics' retention;
-  * the StoreAPI keeps serving a window for `shipper.handoff-grace` (30m) after its upload, until
-    Store Gateway has synced it.
+The StoreAPI is implemented on top of VictoriaMetrics' HTTP API:
 
-**Other commands**
-* `promconfig-sync`: renders the Prometheus Operator's generated config (gzip) into a vmagent
-  scrape config (strips external labels and keys vmagent does not accept), so vmagent scrapes
-  exactly the targets an operator-managed Prometheus would.
-* `build-block`: one-off block build (and optional upload) for a window, prints JSON stats.
+* **Series**: label matchers become a VictoriaMetrics series selector; matchers on external labels
+  are evaluated locally. Samples are read from `/api/v1/export`, re-encoded into XOR chunks
+  (≤120 samples each), labelled with the external labels, and streamed in label order through an
+  external sort with a fixed memory budget that spills to disk. Staleness markers are preserved.
+* **LabelNames / LabelValues**: `/api/v1/labels` and `/api/v1/label/<name>/values`, plus the
+  external labels.
+* Supports response batching, `WithoutReplicaLabels`, `Limit`, and vertical query sharding
+  (see [Query sharding](#query-sharding)).
+* The advertised time range starts at `now − store.window` (6h by default, so Thanos only routes
+  recent queries to the bridge, as with a sidecar) and is extended back to the oldest window that
+  is not yet reliably queryable from the bucket. It never reaches beyond `store.retention`.
+* Concurrent exports are capped (`store.max-concurrent-series`) to bound VictoriaMetrics' memory.
 
-The bridge depends only on documented contracts: the StoreAPI/InfoAPI protobuf (Go code generated
-from Thanos' `.proto` files with protobuf-go, `make proto`), the TSDB block and `meta.json`
-formats, and the bucket layout. Go dependencies: `prometheus/prometheus` (TSDB index/chunk writers,
-labels) and `thanos-io/objstore`. Tested with Thanos v0.42.x and VictoriaMetrics v1.157.0.
+### Shipping blocks
 
-## Usage
+* Windows are aligned to the epoch, like Prometheus blocks. A window is built once
+  `end + shipper.upload-delay` has passed, so moderately late samples are included.
+* Blocks are built in a streaming fashion with memory bounded by `shipper.run-buffer-mb`,
+  independent of the number of series: chunks are written to disk as they arrive, and
+  `(labels, chunk refs)` records are sorted in spill runs and k-way merged into the index.
+  Large instances export each window in several requests, split by metric name.
+* Each block carries a `meta.json` with the Thanos section (external labels, resolution 0,
+  source `vm-bridge`). Files are uploaded chunks first and `meta.json` last, so Thanos never treats
+  a partially uploaded block as complete.
 
-```text
-vm-thanos-bridge run              StoreAPI (:10901) + shipper + /metrics, /-/ready, pprof (:10902)
-  --vm.url=http://localhost:8428
-  --label=prometheus_replica=$(POD_NAME)   external labels (repeatable)
-  --replica-label=prometheus_replica       label(s) Thanos deduplicates on
-  --objstore.config-file=...               Thanos objstore config (same format as the sidecar); empty = no shipping
-  --store.retention=48h                    VictoriaMetrics retention; never serve older data
-  --store.window=6h                        serve at least this far back, plus everything not yet in the bucket
-  --store.max-concurrent-series=4          concurrent Series() exports
-  --shipper.dir=/data/vmbridge             builds, spill files and shipper state (use a persistent volume)
-  --shipper.block-duration=2h --shipper.upload-delay=30m --shipper.max-catch-up=44h
-  --shipper.handoff-grace=30m
-  --shipper.export-shards=0                0 = auto (~1M series per export request)
-vm-thanos-bridge promconfig-sync  --in=prometheus.yaml.gz --out=scrape.yaml [--once]
-vm-thanos-bridge build-block      --vm.url=... --mint=... --maxt=... --label=... [--objstore.config-file=...]
+See [Shipping guarantees](#shipping-guarantees) for how duplicates and gaps are avoided.
+
+### Scrape configuration from the Prometheus Operator
+
+`vm-thanos-bridge promconfig-sync` turns the configuration the Prometheus Operator generates for a
+`Prometheus` resource (the gzipped Secret) into a vmagent scrape configuration. It removes the
+settings vmagent does not accept (external labels, rule files, storage, ...) and substitutes
+`$(VAR)` placeholders, so vmagent scrapes exactly the targets the operator would configure for
+Prometheus: all ServiceMonitors, PodMonitors, Probes and ScrapeConfigs keep working.
+
+## Getting started
+
+### Requirements
+
+* VictoriaMetrics single-node (tested with v1.157.0) and vmagent.
+* Thanos Query, Store Gateway and Compactor (tested with v0.42.x).
+* Object storage supported by [thanos-io/objstore](https://github.com/thanos-io/objstore)
+  (S3, GCS, Azure Blob, ...), configured in the same format as for the Thanos sidecar.
+
+### Running
+
+Run the bridge in the same pod as vmsingle, with a persistent volume for its working directory.
+For high availability, run two or more replicas (each with its own vmagent, vmsingle and bridge)
+that scrape the same targets and differ only in their replica label.
+
+```sh
+vm-thanos-bridge run \
+  --vm.url=http://localhost:8428 \
+  --label=prometheus_replica=$(POD_NAME) \
+  --replica-label=prometheus_replica \
+  --objstore.config-file=/etc/thanos/objstore.yaml \
+  --shipper.dir=/data/vmbridge \
+  --store.retention=48h
 ```
 
-Run it as a sidecar next to vmsingle (one vmagent + vmsingle + bridge per replica, each replica
-with its own `prometheus_replica`), and add the bridge to Thanos Query like a sidecar
-(`--endpoint=<pod>:10901`, or DNS SRV discovery of a headless service). Give vmsingle a
-`-retentionPeriod` a bit longer than `--store.retention`, and keep `--shipper.max-catch-up` below it.
+Configure vmsingle with a `-retentionPeriod` a little longer than `--store.retention`, and keep
+`--shipper.max-catch-up` below it.
 
-Useful metrics: `vmbridge_shipper_oldest_unshipped_window_age_seconds` (alert well before
-max-catch-up), `vmbridge_shipper_windows_total{result}` (`uploaded`, `empty`, `covered`, `failed`,
-`abandoned`, `recovered`), `vmbridge_store_requests_total`, `vmbridge_store_series_waiting`,
-`vmbridge_store_sort_spill_runs_total`.
+Register the bridge with Thanos Query like a sidecar, and deduplicate on the replica label:
 
-## Build and test
+```sh
+thanos query \
+  --endpoint=dnssrv+_grpc._tcp.vm-replicas-headless.monitoring.svc.cluster.local \
+  --query.replica-label=prometheus_replica \
+  ...
+```
+
+A container image can be built with `make image` (see [Development](#development)).
+
+## Configuration
+
+### `vm-thanos-bridge run`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--vm.url` | `http://localhost:8428` | VictoriaMetrics single-node URL |
+| `--vm.timeout` | `30m` | HTTP timeout for VictoriaMetrics requests (window exports can take minutes) |
+| `--label` | | External label `name=value`, repeatable |
+| `--replica-label` | `prometheus_replica` | External label(s) Thanos deduplicates on, repeatable |
+| `--grpc.address` | `:10901` | StoreAPI / InfoAPI / gRPC health |
+| `--http.address` | `:10902` | `/metrics`, `/-/healthy`, `/-/ready`, `/debug/pprof` |
+| `--objstore.config-file` | | Thanos objstore configuration; shipping is disabled when empty |
+| `--objstore.config` | | Same, inline YAML |
+| `--store.retention` | `48h` | Oldest data the StoreAPI serves (VictoriaMetrics' retention) |
+| `--store.window` | `6h` | Serve at least this far back, plus everything not yet in the bucket; `0` serves the full retention |
+| `--store.max-samples` | `50000000` | Maximum samples per Series() call (`0` = unlimited) |
+| `--store.max-concurrent-series` | `4` | Concurrent Series() exports from VictoriaMetrics |
+| `--store.sort-buffer-mb` | `64` | In-memory sort budget per Series() call before spilling |
+| `--store.tmp-dir` | `<shipper.dir>/store-tmp` | Spill directory for Series() sorting |
+| `--store.export-reduce-mem` | `false` | Always use `reduce_mem_usage` exports (by default only for selectors without an exact metric name) |
+| `--shipper.dir` | `/data/vmbridge` | Block builds and shipper state; use a persistent volume |
+| `--shipper.block-duration` | `2h` | Window (block) size |
+| `--shipper.upload-delay` | `30m` | Wait after a window closes before building it |
+| `--shipper.max-catch-up` | `44h` | Never build windows older than this; keep below VictoriaMetrics' retention |
+| `--shipper.handoff-grace` | `30m` | Keep serving a window through the StoreAPI this long after its upload |
+| `--shipper.initial-backfill` | `0` | On first start, also ship windows this far back |
+| `--shipper.interval` | `1m` | How often to look for closed windows |
+| `--shipper.run-buffer-mb` | `64` | Block build memory before spilling a sorted run |
+| `--shipper.scan-bucket` | `true` | Scan the bucket on start so overlapping blocks are never uploaded |
+| `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
+| `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
+| `--log.level` | `info` | `debug`, `info` or `warn` |
+
+### Other commands
+
+* `vm-thanos-bridge promconfig-sync --in=<prometheus.yaml.gz> --out=<scrape.yaml> [--env NAME=VALUE] [--once]`
+  keeps a vmagent scrape configuration in sync with the operator-generated Prometheus
+  configuration (default interval 30s; `--once` for init containers).
+* `vm-thanos-bridge build-block --vm.url=... --mint=... --maxt=... --label=... [--objstore.config-file=...]`
+  builds (and optionally uploads) a block for one window and prints its statistics as JSON.
+  Useful for backfills and capacity tests.
+
+## Monitoring
+
+| Metric | Description |
+|---|---|
+| `vmbridge_shipper_oldest_unshipped_window_age_seconds` | Age of the oldest closed window that is not in the bucket; alert on this well before `max-catch-up` |
+| `vmbridge_shipper_windows_total{result}` | Windows by outcome: `uploaded`, `empty`, `covered`, `failed`, `abandoned`, `recovered` |
+| `vmbridge_shipper_pending_windows` | Closed windows waiting to be shipped |
+| `vmbridge_shipper_last_success_timestamp_seconds` | Time of the last successful upload |
+| `vmbridge_shipper_last_uploaded_window_end_timestamp_seconds` | End of the most recently uploaded window |
+| `vmbridge_shipper_phase_duration_seconds{phase}` | Duration of the ingest, write and upload phases |
+| `vmbridge_shipper_last_block_series`, `..._samples` | Size of the last uploaded block |
+| `vmbridge_store_requests_total{method,result}` | StoreAPI requests |
+| `vmbridge_store_request_duration_seconds{method}` | StoreAPI latency |
+| `vmbridge_store_series_per_request`, `vmbridge_store_samples_per_request` | Series() result sizes |
+| `vmbridge_store_series_waiting` | Series() calls waiting for an export slot |
+| `vmbridge_store_sort_spill_runs_total` | Sorted runs spilled to disk by Series() |
+| `vmbridge_store_merged_fragments_total` | Series fragments merged from `reduce_mem_usage` exports |
+
+Suggested alerts: `vmbridge_shipper_oldest_unshipped_window_age_seconds > 4 * 3600`, and any
+increase of `vmbridge_shipper_windows_total{result="abandoned"}`.
+
+## Design
+
+### Shipping guarantees
+
+* **At most one block per window and replica.** The block's ULID is persisted before the upload
+  starts. If an upload response is lost or the process crashes mid-upload, the window is reconciled
+  against the bucket on the next sync or start: a block with `meta.json` counts as shipped, anything
+  else is deleted as a partial upload and the window is rebuilt.
+* **No overlapping uploads.** On start the shipper scans the bucket. Only blocks of its own replica,
+  or blocks the compactor produced from this stream (replica labels removed, or
+  `prometheus_replica="deduped"`), count as coverage, and a window must be covered completely. The
+  scan fails closed: unreadable metadata stops shipping instead of risking duplicates.
+* **No silent gaps.** Windows that fall behind `--shipper.max-catch-up` are recorded as abandoned
+  and counted; they stay queryable through the StoreAPI until VictoriaMetrics' retention removes them.
+* **Hand-off.** The StoreAPI keeps serving a window for `--shipper.handoff-grace` after its upload,
+  so Store Gateway can sync the block before the bridge stops advertising it.
+
+These properties are covered by failure-injection tests in `pkg/shipper`.
+
+### Query sharding
+
+Thanos Query Frontend can split a query into vertical shards. The bridge implements sharding
+server-side and advertises `SupportsSharding=true`. Relying on Thanos Query to filter instead is
+not safe: for stores without sharding support, Thanos applies the shard filter only to single-series
+responses and passes batched responses (`SeriesBatch`) through unfiltered (`pkg/store/proxy_merge.go`
+as of v0.42.5), so every shard would receive all series. The hash is the one from Thanos'
+`storepb.ShardMatcher`; `make shardcheck` compares both implementations on random inputs.
+
+### Memory
+
+A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all series in memory. Window
+exports therefore use `reduce_mem_usage` (VictoriaMetrics streams storage blocks; fragments of a
+series are merged by the block builder) and are split by metric name on large instances. Series()
+uses plain exports for exact metric-name selectors (fewer fragments) and `reduce_mem_usage` for
+broad selectors.
+
+Block building, bridge only, on a laptop with synthetic data of realistic label cardinality and
+`GOMEMLIMIT=400MiB`:
+
+| Series | Samples per 2h window | Export | Build time | Bridge heap peak | Bridge max RSS | vmsingle peak during export |
+|---|---|---|---|---|---|---|
+| 1.5M | 360M | 1 request | 56 s | 138 MiB | 232 MiB | — |
+| 5M | 1.2B | 1 request, `reduce_mem_usage` | 264 s | 140 MiB | 540 MiB | 1.43 GiB |
+| 10M | 1.2B (60s interval) | 10 requests | 676 s | 254 MiB | 792 MiB | 2.19 GiB |
+
+RSS above the heap is mostly the index writer's memory-mapped output file (reclaimable page cache).
+Bridge memory grows with label cardinality (index symbols and postings), not with sample count.
+
+## Compatibility
+
+The bridge depends only on documented contracts, not on Thanos' Go packages:
+
+* the StoreAPI/InfoAPI protobuf definitions (Go code generated from Thanos v0.42.5's `.proto` files
+  with protobuf-go; `make proto` regenerates them),
+* the Prometheus TSDB block format and Thanos' `meta.json`,
+* the object storage layout read by Store Gateway and Compactor.
+
+Go dependencies are limited to `prometheus/prometheus` (TSDB index and chunk writers, labels) and
+`thanos-io/objstore`. Bridge-built blocks pass `thanos tools bucket verify` and go through
+compaction and downsampling with a strict compactor (`make e2e`).
+
+## Limitations
+
+* **Rule evaluation.** vmalert evaluates rules with MetricsQL, which computes `rate()` and
+  `increase()` differently from PromQL (no extrapolation, the last sample before the window is
+  included, and a new series' first sample counts as an increase). Results for busy counters are
+  close; sparse counters and short windows differ noticeably. For PromQL semantics, evaluate rules
+  through Thanos Query, using Thanos Ruler or vmalert with Thanos Query as its datasource.
+* **Native histograms.** VictoriaMetrics does not store Prometheus native histograms
+  ([VictoriaMetrics#3733](https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3733)): vmagent
+  scrapes classic histograms, and native histograms received via remote write are converted to
+  VictoriaMetrics' `vmrange` buckets, which PromQL cannot use. Only classic histograms are supported.
+* **Value precision.** VictoriaMetrics stores values with about 12–15 significant digits (relative
+  error up to ~1e-12).
+* **Late samples.** Samples arriving after their window has been shipped remain in VictoriaMetrics
+  only.
+* **Sidecar APIs.** The metadata, exemplars, targets and rules APIs are not implemented.
+
+## Development
 
 ```sh
 make test         # unit tests
-make build        # bin/vm-thanos-bridge, bin/loadgen
-make image        # local image for the host architecture
-make push REGISTRY=ghcr.io/<you> TAG=x
-make shardcheck   # sharding hash vs Thanos' implementation (200k random cases)
-make e2e          # needs docker: synthetic data → bridge blocks → Thanos compactor → bucket verify
+make build        # bin/vm-thanos-bridge and bin/loadgen (synthetic data generator)
+make image        # container image for the host architecture
+make push REGISTRY=ghcr.io/<you> TAG=<tag>   # multi-arch image
+make e2e          # Docker: synthetic data → bridge blocks → Thanos compactor → bucket verify
+make shardcheck   # compare the sharding hash with Thanos' implementation
 make proto        # regenerate pkg/thanospb from a pinned Thanos version
 ```
 
-`make e2e` ships 3 days × 20k series as 2h blocks, runs a strict one-shot Thanos v0.42.4 compactor
-(compaction to 8h/48h, 5m downsampling, no `--debug.accept-malformed-index`) and `thanos tools bucket
-verify`; the sample count must match exactly.
-
-## Scale (bridge only, laptop, synthetic data with realistic label cardinality, GOMEMLIMIT=400MiB)
-
-| series | samples / 2h window | export | build time | bridge heap peak | bridge max RSS | vmsingle peak during export |
-|---|---|---|---|---|---|---|
-| 1.5M | 360M | 1 request | 56 s | 138 MiB | 232 MiB | — |
-| 5M | 1.2B | 1 request, reduce_mem_usage | 264 s | 140 MiB | 540 MiB | 1.43 GiB |
-| 10M | 1.2B (60s interval) | 10 shards | 676 s | 254 MiB | 792 MiB | 2.19 GiB |
-
-RSS above heap is mostly the index writer's mmap of its own file (reclaimable page cache). Bridge
-memory depends on label cardinality (index symbols and postings), not on the number of samples.
-A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all series in memory, which
-is why window exports use `reduce_mem_usage` and metric-name sharding.
-
-## Caveats
-
-* **Recording rules / alerts in vmalert use MetricsQL.** Measured on the same samples, everything
-  matched PromQL except `rate()`/`increase()`: MetricsQL does not extrapolate, includes the last
-  sample before the window, and counts a new series' first sample. Busy counters: totals are the
-  same; sparse counters and short windows (`[1m]` with 30s scrapes) differ noticeably. MetricsQL's
-  `rate_prometheus`/`increase_prometheus` do not close the gap (still no extrapolation). For PromQL
-  rule semantics, evaluate rules through Thanos Query (Thanos Ruler, or vmalert with Thanos Query
-  as its datasource).
-* **Native histograms**: VictoriaMetrics does not store Prometheus native histograms (it converts
-  them to its own `vmrange` buckets on remote-write ingestion, and vmagent cannot scrape them;
-  [VictoriaMetrics#3733](https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3733)). PromQL
-  cannot use `vmrange` buckets, so this setup is limited to classic histograms.
-* VictoriaMetrics keeps ~12–15 significant digits per value (relative error ≤ ~1e-12); staleness
-  markers pass through intact. After a vmagent restart, series that vanished while it was down get
-  no staleness markers (the same as after a Prometheus restart).
-* Samples arriving after a window was shipped stay in VictoriaMetrics only.
-* Not provided (the sidecar has them): metadata, exemplars, targets and rules APIs.
-
-## Findings along the way
-
-* **Thanos Query does not apply the query-sharding filter to batched responses** of stores that
-  advertise `SupportsSharding=false` (`pkg/store/proxy_merge.go` only checks single-series
-  responses, as of v0.42.5). Every query-frontend shard then receives all series and the merged
-  result silently loses or mixes samples. The bridge therefore shards server-side.
-* Thanos' penalty-based deduplication can drop up to two samples of sparse series (e.g. 3m recording
-  rules) where a live store and Store Gateway blocks overlap; this happens with the sidecar too.
+`make e2e` ships three days of 20k series as 2h blocks, runs a one-shot Thanos v0.42.4 compactor
+that halts on any error (compaction to 8h and 48h blocks, 5m downsampling), verifies the bucket, and
+checks that every sample arrived.
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). Not affiliated with the Thanos,
-Prometheus or VictoriaMetrics projects.
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+This project is not affiliated with or endorsed by the Thanos, Prometheus or VictoriaMetrics projects.
