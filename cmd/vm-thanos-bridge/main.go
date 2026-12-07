@@ -1,0 +1,416 @@
+// Command vm-thanos-bridge exposes VictoriaMetrics to Thanos: a StoreAPI for
+// recent data and a shipper that uploads 2h TSDB blocks to object storage.
+// It is a drop-in replacement for the Thanos sidecar next to vmsingle.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	_ "net/http/pprof" // profiling on the HTTP port, useful for memory measurements
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"runtime/pprof"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/thanos-io/objstore"
+	"github.com/thanos-io/objstore/client"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
+
+	"github.com/Droppers/vm-thanos-bridge/pkg/blockbuilder"
+	"github.com/Droppers/vm-thanos-bridge/pkg/promconfig"
+	"github.com/Droppers/vm-thanos-bridge/pkg/shipper"
+	"github.com/Droppers/vm-thanos-bridge/pkg/store"
+	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
+	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
+)
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func parseLabels(kvs []string) (labels.Labels, error) {
+	b := labels.NewBuilder(labels.EmptyLabels())
+	for _, kv := range kvs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return labels.EmptyLabels(), fmt.Errorf("invalid label %q, want name=value", kv)
+		}
+		b.Set(k, strings.Trim(v, `"`))
+	}
+	return b.Labels(), nil
+}
+
+func parseTime(s string) (int64, error) {
+	if ms, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return ms, nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return 0, fmt.Errorf("time %q: want unix ms or RFC3339", s)
+	}
+	return t.UnixMilli(), nil
+}
+
+func newLogger(lvl string) log.Logger {
+	l := log.NewLogfmtLogger(log.NewSyncWriter(os.Stderr))
+	l = log.With(l, "ts", log.DefaultTimestampUTC, "caller", log.DefaultCaller)
+	switch lvl {
+	case "debug":
+		return level.NewFilter(l, level.AllowDebug())
+	case "warn":
+		return level.NewFilter(l, level.AllowWarn())
+	default:
+		return level.NewFilter(l, level.AllowInfo())
+	}
+}
+
+func loadBucket(logger log.Logger, file, inline string) (objstore.Bucket, error) {
+	conf := []byte(inline)
+	if file != "" {
+		var err error
+		if conf, err = os.ReadFile(file); err != nil {
+			return nil, err
+		}
+	}
+	if len(strings.TrimSpace(string(conf))) == 0 {
+		return nil, nil
+	}
+	return client.NewBucket(logger, conf, "vm-thanos-bridge", nil)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: vm-thanos-bridge <run|promconfig-sync|build-block> [flags]")
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "run":
+		err = cmdRun(os.Args[2:])
+	case "promconfig-sync":
+		err = cmdPromConfigSync(os.Args[2:])
+	case "build-block":
+		err = cmdBuildBlock(os.Args[2:])
+	default:
+		err = fmt.Errorf("unknown command %q", os.Args[1])
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+// ---------------------------------------------------------------------------
+
+func cmdRun(args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	var (
+		extLabels      multiFlag
+		logLevel       = fs.String("log.level", "info", "debug|info|warn")
+		vmURL          = fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics single-node URL")
+		vmTimeout      = fs.Duration("vm.timeout", 30*time.Minute, "HTTP timeout for VictoriaMetrics requests (window exports can be long)")
+		grpcAddr       = fs.String("grpc.address", ":10901", "StoreAPI/InfoAPI listen address")
+		httpAddr       = fs.String("http.address", ":10902", "metrics/health/pprof listen address")
+		objFile        = fs.String("objstore.config-file", "", "Thanos objstore config file (empty disables shipping)")
+		objInline      = fs.String("objstore.config", "", "Thanos objstore config (inline YAML)")
+		retention      = fs.Duration("store.retention", 48*time.Hour, "VictoriaMetrics retention; the StoreAPI never serves older data")
+		storeWindow    = fs.Duration("store.window", 6*time.Hour, "serve at least this far back, plus everything not yet in the bucket (0 = full retention)")
+		maxSamples     = fs.Int64("store.max-samples", 50_000_000, "max samples per Series() call (0 = unlimited)")
+		storeTmpDir    = fs.String("store.tmp-dir", "", "spill dir for sorting large Series() results (default <shipper.dir>/store-tmp)")
+		sortBufferMB   = fs.Int("store.sort-buffer-mb", 64, "in-memory sort budget per Series() call before spilling (MiB)")
+		exportReduce   = fs.Bool("store.export-reduce-mem", false, "use reduce_mem_usage exports for Series() (flat VM memory, ~6x more data for live series)")
+		maxConcurrent  = fs.Int("store.max-concurrent-series", 4, "max concurrent Series() exports from VictoriaMetrics")
+		handoffGrace   = fs.Duration("shipper.handoff-grace", 30*time.Minute, "keep serving a window via StoreAPI this long after its upload (Store Gateway sync + Query endpoint refresh)")
+		shipDir        = fs.String("shipper.dir", "/data/vmbridge", "working dir for block builds and shipper state (use a PVC)")
+		blockDuration  = fs.Duration("shipper.block-duration", 2*time.Hour, "block window size")
+		uploadDelay    = fs.Duration("shipper.upload-delay", 30*time.Minute, "wait after a window closes before building it")
+		backfill       = fs.Duration("shipper.initial-backfill", 0, "on first start, also ship windows this far back")
+		maxCatchUp     = fs.Duration("shipper.max-catch-up", 44*time.Hour, "never build windows older than this (keep below VM retention)")
+		shipInterval   = fs.Duration("shipper.interval", time.Minute, "how often to look for closed windows")
+		runBufferMB    = fs.Int("shipper.run-buffer-mb", 64, "in-memory buffer before spilling a sorted run (MiB)")
+		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on start to never upload overlapping blocks")
+		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
+		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
+	)
+	var replicaLabels multiFlag
+	fs.Var(&extLabels, "label", "external label name=value (repeatable), e.g. prometheus_replica=$(POD_NAME)")
+	fs.Var(&replicaLabels, "replica-label", "external label Thanos deduplicates on (repeatable, default prometheus_replica)")
+	_ = fs.Parse(args)
+	if len(replicaLabels) == 0 {
+		replicaLabels = multiFlag{"prometheus_replica"}
+	}
+
+	logger := newLogger(*logLevel)
+	ext, err := parseLabels(extLabels)
+	if err != nil {
+		return err
+	}
+	if ext.IsEmpty() {
+		return errors.New("at least one --label is required (Thanos needs external labels)")
+	}
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+
+	vmc, err := vm.New(*vmURL, *vmTimeout)
+	if err != nil {
+		return err
+	}
+	if *storeTmpDir == "" {
+		*storeTmpDir = filepath.Join(*shipDir, "store-tmp")
+	}
+	storeOpts := store.Options{ExternalLabels: ext, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
+		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent}
+
+	// Shipper (created first: the store's MinTime depends on what is shipped).
+	bkt, err := loadBucket(log.With(logger, "component", "objstore"), *objFile, *objInline)
+	if err != nil {
+		return fmt.Errorf("objstore: %w", err)
+	}
+	var sh *shipper.Shipper
+	if bkt == nil {
+		level.Warn(logger).Log("msg", "no objstore config, shipping disabled (StoreAPI serves full retention)")
+		storeOpts.Window = 0
+	} else {
+		sh, err = shipper.New(log.With(logger, "component", "shipper"), vmc, bkt, shipper.Options{
+			BlockDuration:   *blockDuration,
+			UploadDelay:     *uploadDelay,
+			InitialBackfill: *backfill,
+			MaxCatchUp:      *maxCatchUp,
+			Retention:       *retention,
+			HandoffGrace:    *handoffGrace,
+			ReplicaLabels:   replicaLabels,
+			Interval:        *shipInterval,
+			Dir:             *shipDir,
+			RunBufferBytes:  *runBufferMB << 20,
+			ExternalLabels:  ext,
+			ScanBucket:      *scanBucket,
+			ExportShards:    *exportShards,
+			SeriesPerShard:  *seriesPerShard,
+		}, reg)
+		if err != nil {
+			return err
+		}
+		storeOpts.OldestUnshipped = sh.OldestUnshipped
+	}
+	st := store.New(vmc, storeOpts, log.With(logger, "component", "store"), reg)
+
+	ctx, cancel := signalContext()
+	defer cancel()
+	errc := make(chan error, 3)
+
+	// gRPC.
+	lis, err := net.Listen("tcp", *grpcAddr)
+	if err != nil {
+		return err
+	}
+	srv := grpc.NewServer(
+		grpc.MaxSendMsgSize(1<<31-1),
+		grpc.MaxRecvMsgSize(16<<20),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
+	)
+	thanospb.RegisterStoreServer(srv, st)
+	thanospb.RegisterInfoServer(srv, st)
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(srv, hs)
+	go func() { errc <- srv.Serve(lis) }()
+	level.Info(logger).Log("msg", "StoreAPI listening", "addr", *grpcAddr, "external_labels", ext.String())
+
+	// HTTP.
+	mux := http.DefaultServeMux // includes pprof
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
+	mux.HandleFunc("/-/healthy", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("OK\n")) })
+	mux.HandleFunc("/-/ready", func(w http.ResponseWriter, r *http.Request) {
+		cctx, c := context.WithTimeout(r.Context(), 3*time.Second)
+		defer c()
+		if err := vmc.Healthy(cctx); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("OK\n"))
+	})
+	hsrv := &http.Server{Addr: *httpAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { errc <- hsrv.ListenAndServe() }()
+
+	if sh != nil {
+		go func() { errc <- sh.Run(ctx) }()
+	}
+
+	select {
+	case <-ctx.Done():
+	case err := <-errc:
+		if err != nil {
+			level.Error(logger).Log("msg", "component failed", "err", err)
+		}
+	}
+	cancel()
+	srv.GracefulStop()
+	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer scancel()
+	_ = hsrv.Shutdown(sctx)
+	if bkt != nil {
+		_ = bkt.Close()
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+
+func cmdPromConfigSync(args []string) error {
+	fs := flag.NewFlagSet("promconfig-sync", flag.ExitOnError)
+	var env multiFlag
+	in := fs.String("in", "/etc/prometheus/config/prometheus.yaml.gz", "operator-generated Prometheus config (gzip or plain)")
+	out := fs.String("out", "/etc/vmagent/config_out/scrape.yaml", "output scrape config for vmagent")
+	interval := fs.Duration("interval", 30*time.Second, "sync interval")
+	once := fs.Bool("once", false, "render once and exit (use as init container)")
+	logLevel := fs.String("log.level", "info", "debug|info|warn")
+	fs.Var(&env, "env", "NAME=VALUE substituted for $(NAME) (repeatable)")
+	_ = fs.Parse(args)
+
+	envs := map[string]string{"SHARD": "0"}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		envs[k] = v
+	}
+	opts := promconfig.Options{In: *in, Out: *out, Env: envs, Interval: *interval}
+	logger := newLogger(*logLevel)
+	if *once {
+		// Retry for a while: the operator may not have written the secret yet.
+		var err error
+		for i := 0; i < 60; i++ {
+			if _, err = promconfig.SyncOnce(opts); err == nil {
+				level.Info(logger).Log("msg", "scrape config rendered", "out", *out)
+				return nil
+			}
+			time.Sleep(2 * time.Second)
+		}
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	return promconfig.Run(ctx, logger, opts)
+}
+
+// ---------------------------------------------------------------------------
+
+func cmdBuildBlock(args []string) error {
+	fs := flag.NewFlagSet("build-block", flag.ExitOnError)
+	var extLabels multiFlag
+	vmURL := fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics URL")
+	dir := fs.String("dir", "./blocks", "output dir")
+	mintS := fs.String("mint", "", "window start (unix ms or RFC3339)")
+	maxtS := fs.String("maxt", "", "window end, exclusive (unix ms or RFC3339)")
+	runBufferMB := fs.Int("run-buffer-mb", 64, "run buffer (MiB)")
+	objFile := fs.String("objstore.config-file", "", "if set, upload the block")
+	keep := fs.Bool("keep", true, "keep the local block after upload")
+	heapProfile := fs.String("heap-profile", "", "write a heap profile at peak heap usage to this file")
+	shards := fs.Int("shards", 1, "split the export by metric name into N requests")
+	fs.Var(&extLabels, "label", "external label name=value (repeatable)")
+	_ = fs.Parse(args)
+
+	logger := newLogger("info")
+	ext, err := parseLabels(extLabels)
+	if err != nil {
+		return err
+	}
+	mint, err := parseTime(*mintS)
+	if err != nil {
+		return err
+	}
+	maxt, err := parseTime(*maxtS)
+	if err != nil {
+		return err
+	}
+	vmc, err := vm.New(*vmURL, 2*time.Hour)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(*dir, 0o755); err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	// Sample heap usage while building.
+	var peakHeap uint64
+	stop := make(chan struct{})
+	go func() {
+		t := time.NewTicker(200 * time.Millisecond)
+		defer t.Stop()
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				runtime.ReadMemStats(&ms)
+				if ms.HeapInuse > peakHeap && *heapProfile != "" && ms.HeapInuse > peakHeap+16<<20 {
+					if f, err := os.Create(*heapProfile); err == nil {
+						_ = pprof.WriteHeapProfile(f)
+						_ = f.Close()
+					}
+				}
+				peakHeap = max(peakHeap, ms.HeapInuse)
+			}
+		}
+	}()
+
+	start := time.Now()
+	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext}, mint, maxt,
+		func(ctx context.Context, fn func(*vm.Series) error) error {
+			return vmc.ExportWindowSharded(ctx, mint, maxt-1, *shards, fn)
+		})
+	close(stop)
+	if err != nil {
+		return err
+	}
+	if *objFile != "" {
+		bkt, err := loadBucket(logger, *objFile, "")
+		if err != nil {
+			return err
+		}
+		if err := blockbuilder.Upload(ctx, logger, bkt, st.Dir); err != nil {
+			return err
+		}
+		if !*keep {
+			_ = os.RemoveAll(st.Dir)
+		}
+	}
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	maxRSS := uint64(ru.Maxrss) // bytes on darwin, KiB on linux
+	if runtime.GOOS == "linux" {
+		maxRSS *= 1024
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"ulid": st.ULID.String(), "dir": st.Dir, "series": st.Series, "chunks": st.Chunks, "samples": st.Samples,
+		"runs": st.Runs, "fragmented": st.FragmentedSeries,
+		"ingest_seconds": st.IngestDuration.Seconds(), "write_seconds": st.WriteDuration.Seconds(), "total_seconds": time.Since(start).Seconds(),
+		"peak_heap_inuse_mib": peakHeap >> 20, "max_rss_mib": maxRSS >> 20,
+	})
+}

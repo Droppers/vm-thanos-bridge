@@ -1,0 +1,530 @@
+// Package extsort sorts (labels, XOR chunks) records by label set with bounded
+// memory: records are buffered up to a byte budget, then sorted and spilled to
+// run files, and finally k-way merged. Records with identical labels (series
+// that arrived in several fragments) are merged into one, with their samples
+// re-encoded into full chunks.
+//
+// Used by the block builder (whole 2h windows) and by the StoreAPI (query
+// results must be streamed sorted by labels).
+package extsort
+
+import (
+	"bufio"
+	"container/heap"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"unsafe"
+
+	"github.com/prometheus/prometheus/model/labels"
+
+	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
+)
+
+// Record is one series with its encoded chunks.
+type Record struct {
+	Labels labels.Labels
+	Chunks []xorchunk.Chunk
+}
+
+// Sorter buffers records and spills sorted runs to dir when the buffer exceeds limit bytes.
+type Sorter struct {
+	dir     string
+	limit   int
+	symbols bool
+
+	recs []Record
+	size int
+	syms map[string]struct{}
+	runs int
+
+	// Stats
+	Records   int
+	Fragments int // records merged into an earlier record with the same labels
+}
+
+// New creates a sorter. Run files go to dir, which is created on first spill
+// and removed by Close. If collectSymbols is set, the sorted, de-duplicated
+// label names and values are available via Symbols (needed for TSDB indexes).
+func New(dir string, limit int, collectSymbols bool) *Sorter {
+	if limit <= 0 {
+		limit = 64 << 20
+	}
+	s := &Sorter{dir: dir, limit: limit, symbols: collectSymbols}
+	if collectSymbols {
+		s.syms = map[string]struct{}{}
+	}
+	return s
+}
+
+// Runs returns the number of spilled runs so far.
+func (s *Sorter) Runs() int { return s.runs }
+
+// Close removes the run files.
+func (s *Sorter) Close() error { return os.RemoveAll(s.dir) }
+
+// Add buffers a record (the sorter keeps references to its labels and chunk data).
+func (s *Sorter) Add(r Record) error {
+	sz := 64
+	r.Labels.Range(func(l labels.Label) {
+		sz += len(l.Name) + len(l.Value) + 32
+		if s.symbols {
+			s.syms[l.Name] = struct{}{}
+			s.syms[l.Value] = struct{}{}
+		}
+	})
+	for _, c := range r.Chunks {
+		sz += len(c.Data) + 48
+	}
+	s.recs = append(s.recs, r)
+	s.size += sz
+	s.Records++
+	if s.size >= s.limit {
+		return s.spill()
+	}
+	return nil
+}
+
+func (s *Sorter) sortBuffer() {
+	slices.SortStableFunc(s.recs, func(a, b Record) int { return labels.Compare(a.Labels, b.Labels) })
+}
+
+func (s *Sorter) sortedSymbols() []string {
+	out := make([]string, 0, len(s.syms))
+	for k := range s.syms {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *Sorter) spill() error {
+	if len(s.recs) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return err
+	}
+	s.sortBuffer()
+	if err := writeFile(runPath(s.dir, s.runs), func(w *bufio.Writer) error {
+		var buf []byte
+		for _, r := range s.recs {
+			buf = encodeRecord(buf[:0], r)
+			if _, err := w.Write(buf); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("write run: %w", err)
+	}
+	if s.symbols {
+		syms := s.sortedSymbols()
+		if err := writeFile(symPath(s.dir, s.runs), func(w *bufio.Writer) error {
+			var tmp [binary.MaxVarintLen64]byte
+			for _, sym := range syms {
+				n := binary.PutUvarint(tmp[:], uint64(len(sym)))
+				if _, err := w.Write(tmp[:n]); err != nil {
+					return err
+				}
+				if _, err := w.WriteString(sym); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("write symbols: %w", err)
+		}
+		s.syms = map[string]struct{}{}
+	}
+	s.runs++
+	clear(s.recs)
+	s.recs = s.recs[:0]
+	s.size = 0
+	return nil
+}
+
+// finish prepares iteration: if anything was spilled, the rest is spilled too
+// (so everything is merged from runs); otherwise the buffer is sorted in memory.
+func (s *Sorter) finish() error {
+	if s.runs > 0 {
+		return s.spill()
+	}
+	s.sortBuffer()
+	return nil
+}
+
+// Symbols calls fn for every distinct label name/value in sorted order.
+// Must be called before Iterate. Requires collectSymbols.
+func (s *Sorter) Symbols(fn func(string) error) error {
+	if !s.symbols {
+		return fmt.Errorf("symbols were not collected")
+	}
+	if err := s.finish(); err != nil {
+		return err
+	}
+	if s.runs == 0 {
+		for _, sym := range s.sortedSymbols() {
+			if err := fn(sym); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	h := &symHeap{}
+	for i := 0; i < s.runs; i++ {
+		f, err := os.Open(symPath(s.dir, i))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sr := &symReader{r: bufio.NewReaderSize(f, 64<<10)}
+		if err := sr.next(); err != nil {
+			return err
+		}
+		if !sr.done {
+			*h = append(*h, sr)
+		}
+	}
+	heap.Init(h)
+	var last string
+	first := true
+	for h.Len() > 0 {
+		top := (*h)[0]
+		if first || top.cur != last {
+			if err := fn(top.cur); err != nil {
+				return err
+			}
+			last, first = top.cur, false
+		}
+		if err := top.next(); err != nil {
+			return err
+		}
+		if top.done {
+			heap.Pop(h)
+		} else {
+			heap.Fix(h, 0)
+		}
+	}
+	return nil
+}
+
+// Iterate calls fn for every distinct series in label order, merging records
+// with equal labels. Can be called once.
+func (s *Sorter) Iterate(fn func(Record) error) error {
+	if err := s.finish(); err != nil {
+		return err
+	}
+	var next func() (Record, bool, error)
+	if s.runs == 0 {
+		i := 0
+		next = func() (Record, bool, error) {
+			if i >= len(s.recs) {
+				return Record{}, false, nil
+			}
+			r := s.recs[i]
+			s.recs[i] = Record{} // release for GC as we go
+			i++
+			return r, true, nil
+		}
+	} else {
+		h := &runHeap{}
+		for i := 0; i < s.runs; i++ {
+			rr, err := openRun(runPath(s.dir, i), readBufferSize(s.runs))
+			if err != nil {
+				return err
+			}
+			defer rr.f.Close()
+			if !rr.done {
+				*h = append(*h, rr)
+			}
+		}
+		heap.Init(h)
+		next = func() (Record, bool, error) {
+			if h.Len() == 0 {
+				return Record{}, false, nil
+			}
+			top := (*h)[0]
+			r := top.cur
+			if err := top.next(); err != nil {
+				return r, false, err
+			}
+			if top.done {
+				heap.Pop(h)
+			} else {
+				heap.Fix(h, 0)
+			}
+			return r, true, nil
+		}
+	}
+
+	cur, ok, err := next()
+	if err != nil || !ok {
+		return err
+	}
+	fragmented := false
+	for {
+		nxt, ok, err := next()
+		if err != nil {
+			return err
+		}
+		if ok && labels.Equal(nxt.Labels, cur.Labels) {
+			// Collect all fragments first, merge once (re-encoding per fragment is quadratic).
+			cur.Chunks = append(cur.Chunks, nxt.Chunks...)
+			s.Fragments++
+			fragmented = true
+			continue
+		}
+		if fragmented {
+			if cur.Chunks, err = MergeChunks(cur.Chunks); err != nil {
+				return err
+			}
+			fragmented = false
+		}
+		if err := fn(cur); err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+		cur = nxt
+	}
+}
+
+// MergeChunks decodes, sorts, de-duplicates and re-encodes the samples of a
+// series that arrived in several fragments.
+func MergeChunks(chks []xorchunk.Chunk) ([]xorchunk.Chunk, error) {
+	var ts []int64
+	var vs []float64
+	for _, c := range chks {
+		var err error
+		if ts, vs, err = xorchunk.Decode(c.Data, ts, vs); err != nil {
+			return nil, err
+		}
+	}
+	type sample struct {
+		t int64
+		v float64
+	}
+	ss := make([]sample, len(ts))
+	for i := range ss {
+		ss[i] = sample{ts[i], vs[i]}
+	}
+	slices.SortStableFunc(ss, func(a, b sample) int {
+		switch {
+		case a.t < b.t:
+			return -1
+		case a.t > b.t:
+			return 1
+		}
+		return 0
+	})
+	ts, vs = ts[:0], vs[:0]
+	for _, x := range ss {
+		if n := len(ts); n > 0 && ts[n-1] == x.t {
+			vs[n-1] = x.v
+			continue
+		}
+		ts = append(ts, x.t)
+		vs = append(vs, x.v)
+	}
+	return xorchunk.Encode(nil, ts, vs, xorchunk.MaxSamplesPerChunk), nil
+}
+
+// ---------------------------------------------------------------------------
+
+func runPath(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("run-%05d", i)) }
+func symPath(dir string, i int) string { return filepath.Join(dir, fmt.Sprintf("sym-%05d", i)) }
+
+func writeFile(path string, fn func(*bufio.Writer) error) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	if err := fn(w); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// Record layout:
+//
+//	uvarint numLabels, then per label: uvarint len, name, uvarint len, value
+//	uvarint numChunks, then per chunk: varint mint, uvarint (maxt-mint), uvarint len, data
+func encodeRecord(buf []byte, r Record) []byte {
+	buf = binary.AppendUvarint(buf, uint64(r.Labels.Len()))
+	r.Labels.Range(func(l labels.Label) {
+		buf = binary.AppendUvarint(buf, uint64(len(l.Name)))
+		buf = append(buf, l.Name...)
+		buf = binary.AppendUvarint(buf, uint64(len(l.Value)))
+		buf = append(buf, l.Value...)
+	})
+	buf = binary.AppendUvarint(buf, uint64(len(r.Chunks)))
+	for _, c := range r.Chunks {
+		buf = binary.AppendVarint(buf, c.MinTime)
+		buf = binary.AppendUvarint(buf, uint64(c.MaxTime-c.MinTime))
+		buf = binary.AppendUvarint(buf, uint64(len(c.Data)))
+		buf = append(buf, c.Data...)
+	}
+	return buf
+}
+
+type runReader struct {
+	f       *os.File
+	r       *bufio.Reader
+	cur     Record
+	done    bool
+	sb      labels.ScratchBuilder
+	scratch []byte
+}
+
+// readBufferSize keeps the merge's read buffers at ~16 MiB in total (32-256 KiB each).
+func readBufferSize(runs int) int {
+	return min(256<<10, max(32<<10, (16<<20)/max(runs, 1)))
+}
+
+func openRun(path string, bufSize int) (*runReader, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	rr := &runReader{f: f, r: bufio.NewReaderSize(f, bufSize), sb: labels.NewScratchBuilder(32)}
+	rr.sb.SetUnsafeAdd(true) // label bytes point into rr.scratch, which is reused
+	return rr, rr.next()
+}
+
+func (rr *runReader) next() error {
+	n, err := binary.ReadUvarint(rr.r)
+	if err == io.EOF {
+		rr.done = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	type span struct{ no, nl, vo, vl int }
+	spans := make([]span, n)
+	rr.scratch = rr.scratch[:0]
+	for i := range spans {
+		nl, err := binary.ReadUvarint(rr.r)
+		if err != nil {
+			return err
+		}
+		spans[i].no, spans[i].nl = len(rr.scratch), int(nl)
+		if rr.scratch, err = readN(rr.r, rr.scratch, int(nl)); err != nil {
+			return err
+		}
+		vl, err := binary.ReadUvarint(rr.r)
+		if err != nil {
+			return err
+		}
+		spans[i].vo, spans[i].vl = len(rr.scratch), int(vl)
+		if rr.scratch, err = readN(rr.r, rr.scratch, int(vl)); err != nil {
+			return err
+		}
+	}
+	rr.sb.Reset()
+	for _, sp := range spans {
+		rr.sb.Add(yolo(rr.scratch[sp.no:sp.no+sp.nl]), yolo(rr.scratch[sp.vo:sp.vo+sp.vl]))
+	}
+	lset := rr.sb.Labels()
+
+	nc, err := binary.ReadUvarint(rr.r)
+	if err != nil {
+		return err
+	}
+	chks := make([]xorchunk.Chunk, nc)
+	for i := range chks {
+		mint, err := binary.ReadVarint(rr.r)
+		if err != nil {
+			return err
+		}
+		d, err := binary.ReadUvarint(rr.r)
+		if err != nil {
+			return err
+		}
+		l, err := binary.ReadUvarint(rr.r)
+		if err != nil {
+			return err
+		}
+		data := make([]byte, l)
+		if _, err := io.ReadFull(rr.r, data); err != nil {
+			return err
+		}
+		chks[i] = xorchunk.Chunk{MinTime: mint, MaxTime: mint + int64(d), Data: data}
+	}
+	rr.cur = Record{Labels: lset, Chunks: chks}
+	return nil
+}
+
+func readN(r *bufio.Reader, dst []byte, n int) ([]byte, error) {
+	off := len(dst)
+	dst = slices.Grow(dst, n)[:off+n]
+	_, err := io.ReadFull(r, dst[off:])
+	return dst, err
+}
+
+func yolo(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(&b[0], len(b))
+}
+
+type runHeap []*runReader
+
+func (h runHeap) Len() int           { return len(h) }
+func (h runHeap) Less(i, j int) bool { return labels.Compare(h[i].cur.Labels, h[j].cur.Labels) < 0 }
+func (h runHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *runHeap) Push(x any)        { *h = append(*h, x.(*runReader)) }
+func (h *runHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+type symReader struct {
+	r    *bufio.Reader
+	cur  string
+	done bool
+}
+
+func (s *symReader) next() error {
+	n, err := binary.ReadUvarint(s.r)
+	if err == io.EOF {
+		s.done = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(s.r, b); err != nil {
+		return err
+	}
+	s.cur = string(b)
+	return nil
+}
+
+type symHeap []*symReader
+
+func (h symHeap) Len() int           { return len(h) }
+func (h symHeap) Less(i, j int) bool { return h[i].cur < h[j].cur }
+func (h symHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *symHeap) Push(x any)        { *h = append(*h, x.(*symReader)) }
+func (h *symHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}

@@ -1,0 +1,232 @@
+// Package blockbuilder builds Thanos-compatible TSDB blocks from a stream of
+// series without holding the whole block in memory.
+//
+// Prometheus' index writer requires series in sorted label order, and chunk
+// references that increase in that same order. Series arrive from
+// VictoriaMetrics in arbitrary order (and possibly in fragments), so they go
+// through an external sort (pkg/extsort): chunks are encoded on arrival,
+// buffered, spilled in sorted runs, and merged; symbols are merged the same way.
+// Peak memory is roughly RunBufferBytes plus the index writer's symbol table.
+package blockbuilder
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/storage"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
+	"github.com/prometheus/prometheus/tsdb/chunks"
+	"github.com/prometheus/prometheus/tsdb/index"
+
+	"github.com/Droppers/vm-thanos-bridge/pkg/extsort"
+	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
+	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
+)
+
+// SourceVMBridge marks blocks produced by this bridge in meta.json.
+const SourceVMBridge = "vm-bridge"
+
+// ErrEmpty is returned when the window contains no samples.
+var ErrEmpty = errors.New("no samples in window")
+
+// Options configures a build.
+type Options struct {
+	// Dir is the working directory. The block ends up in Dir/<ULID>.
+	Dir string
+	// RunBufferBytes is the in-memory buffer size before spilling a sorted run.
+	RunBufferBytes int
+	// ExternalLabels go into the Thanos section of meta.json.
+	ExternalLabels labels.Labels
+	// Source is written to meta.json (defaults to SourceVMBridge).
+	Source string
+}
+
+// ExportFunc streams all series of the window into fn.
+type ExportFunc func(ctx context.Context, fn func(*vm.Series) error) error
+
+// Stats describes a built block.
+type Stats struct {
+	ULID             ulid.ULID
+	Dir              string
+	MinTime, MaxTime int64
+	Series           uint64
+	Chunks           uint64
+	Samples          uint64
+	Runs             int
+	// FragmentedSeries counts series that arrived in more than one piece
+	// (normal with reduce_mem_usage exports) and were merged.
+	FragmentedSeries int
+	IngestDuration   time.Duration
+	WriteDuration    time.Duration
+}
+
+// Build builds a block for [mint, maxt) (maxt exclusive, like TSDB block meta).
+func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int64, export ExportFunc) (*Stats, error) {
+	if opts.RunBufferBytes <= 0 {
+		opts.RunBufferBytes = 64 << 20
+	}
+	if opts.Source == "" {
+		opts.Source = SourceVMBridge
+	}
+	if opts.ExternalLabels.IsEmpty() {
+		return nil, errors.New("external labels are required for Thanos blocks")
+	}
+
+	id := ulid.MustNew(ulid.Now(), rand.Reader)
+	workDir := filepath.Join(opts.Dir, id.String()+".work")
+	runDir := filepath.Join(workDir, "runs")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(workDir)
+
+	st := &Stats{ULID: id, MinTime: mint, MaxTime: maxt}
+
+	// Phase 1: ingest (encode + buffer/spill sorted runs).
+	t0 := time.Now()
+	sorter := extsort.New(runDir, opts.RunBufferBytes, true)
+	err := export(ctx, func(s *vm.Series) error {
+		ts, vs := clip(s.Timestamps, s.Values, mint, maxt)
+		if len(ts) == 0 {
+			return nil
+		}
+		return sorter.Add(extsort.Record{Labels: s.Labels, Chunks: xorchunk.Encode(nil, ts, vs, xorchunk.MaxSamplesPerChunk)})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("export window: %w", err)
+	}
+	st.IngestDuration = time.Since(t0)
+	if sorter.Records == 0 {
+		return st, ErrEmpty
+	}
+
+	// Phase 2: merge into chunks + index.
+	t1 := time.Now()
+	blockTmp := filepath.Join(workDir, id.String())
+	if err := writeBlock(ctx, blockTmp, sorter, st); err != nil {
+		return nil, err
+	}
+	st.Runs = sorter.Runs()
+	st.FragmentedSeries = sorter.Fragments
+
+	meta := &Meta{
+		ULID:       id,
+		MinTime:    mint,
+		MaxTime:    maxt,
+		Version:    1,
+		Stats:      MetaStats{NumSeries: st.Series, NumChunks: st.Chunks, NumSamples: st.Samples, NumFloatSamples: st.Samples},
+		Compaction: MetaCompaction{Level: 1, Sources: []ulid.ULID{id}},
+	}
+	meta.Thanos.Version = 1
+	meta.Thanos.Labels = opts.ExternalLabels.Map()
+	meta.Thanos.Source = opts.Source
+	if err := writeMeta(blockTmp, meta); err != nil {
+		return nil, fmt.Errorf("write meta: %w", err)
+	}
+	final := filepath.Join(opts.Dir, id.String())
+	if err := os.Rename(blockTmp, final); err != nil {
+		return nil, err
+	}
+	st.Dir = final
+	st.WriteDuration = time.Since(t1)
+	level.Info(logger).Log("msg", "built block", "ulid", id, "mint", time.UnixMilli(mint).UTC(), "maxt", time.UnixMilli(maxt).UTC(),
+		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "runs", st.Runs, "fragmented", st.FragmentedSeries,
+		"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
+	return st, nil
+}
+
+// clip restricts samples to [mint, maxt).
+func clip(ts []int64, vs []float64, mint, maxt int64) ([]int64, []float64) {
+	lo, _ := slices.BinarySearch(ts, mint)
+	hi, _ := slices.BinarySearch(ts, maxt)
+	return ts[lo:hi], vs[lo:hi]
+}
+
+func writeBlock(ctx context.Context, dir string, sorter *extsort.Sorter, st *Stats) (err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	chunkw, err := chunks.NewWriter(filepath.Join(dir, ChunksDirname))
+	if err != nil {
+		return fmt.Errorf("chunk writer: %w", err)
+	}
+	defer func() {
+		if cerr := chunkw.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+	}()
+	indexw, err := index.NewWriter(ctx, filepath.Join(dir, IndexFilename))
+	if err != nil {
+		return fmt.Errorf("index writer: %w", err)
+	}
+	defer func() {
+		if cerr := indexw.Close(); err == nil && cerr != nil {
+			err = cerr
+		}
+	}()
+
+	if err := sorter.Symbols(indexw.AddSymbol); err != nil {
+		return fmt.Errorf("add symbols: %w", err)
+	}
+
+	var ref storage.SeriesRef
+	metas := make([]chunks.Meta, 0, 8)
+	return sorter.Iterate(func(rec extsort.Record) error {
+		if ref%10000 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		metas = metas[:0]
+		for _, c := range rec.Chunks {
+			ch, err := chunkenc.FromData(chunkenc.EncXOR, c.Data)
+			if err != nil {
+				return err
+			}
+			metas = append(metas, chunks.Meta{Chunk: ch, MinTime: c.MinTime, MaxTime: c.MaxTime})
+			st.Samples += uint64(ch.NumSamples())
+		}
+		if err := chunkw.WriteChunks(metas...); err != nil {
+			return fmt.Errorf("write chunks: %w", err)
+		}
+		if err := indexw.AddSeries(ref, rec.Labels, metas...); err != nil {
+			return fmt.Errorf("add series %s: %w", rec.Labels, err)
+		}
+		ref++
+		st.Series++
+		st.Chunks += uint64(len(metas))
+		return nil
+	})
+}
+
+// CleanupWorkDirs removes leftovers of interrupted builds: work dirs and
+// completed block dirs (a crash between building and the post-upload cleanup
+// leaves those behind; their windows are rebuilt or reconciled by the shipper).
+func CleanupWorkDirs(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		_, ulidErr := ulid.Parse(name)
+		if e.IsDir() && (strings.HasSuffix(name, ".work") || ulidErr == nil) {
+			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

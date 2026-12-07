@@ -1,0 +1,132 @@
+package vm
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
+)
+
+func TestSelector(t *testing.T) {
+	cases := []struct {
+		ms   []*labels.Matcher
+		want string
+	}{
+		{[]*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "__name__", "up")}, `{__name__="up"}`},
+		{[]*labels.Matcher{
+			labels.MustNewMatcher(labels.MatchRegexp, "job", `a\.b|"c"`),
+			labels.MustNewMatcher(labels.MatchNotEqual, "x", ""),
+		}, `{job=~"a\\.b|\"c\"",x!=""}`},
+		// Only empty-matching matchers: add __name__!="".
+		{[]*labels.Matcher{labels.MustNewMatcher(labels.MatchRegexp, "job", ".*")}, `{job=~".*",__name__!=""}`},
+		{[]*labels.Matcher{labels.MustNewMatcher(labels.MatchEqual, "http.method", "GET")}, `{"http.method"="GET"}`},
+	}
+	for _, c := range cases {
+		if got := Selector(c.ms); got != c.want {
+			t.Errorf("Selector(%v) = %s, want %s", c.ms, got, c.want)
+		}
+	}
+}
+
+func TestExportDecoding(t *testing.T) {
+	body := `{"metric":{"__name__":"demo","job":"j","instance":"i"},"values":[1.5,"Infinity",null,"-Infinity",2],"timestamps":[1000,2000,3000,4000,5000]}
+{"metric":{"__name__":"unsorted","z":"1","a":""},"values":[3,1,2,9],"timestamps":[3000,1000,2000,2000]}
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/export" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = r.ParseForm()
+		if r.Form.Get("start") != "1.000" || r.Form.Get("end") != "5.000" {
+			t.Errorf("unexpected time range %q %q", r.Form.Get("start"), r.Form.Get("end"))
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Series
+	err = c.Export(context.Background(), []string{AllSeriesSelector}, 1000, 5000, func(s *Series) error {
+		got = append(got, Series{Labels: s.Labels, Timestamps: append([]int64(nil), s.Timestamps...), Values: append([]float64(nil), s.Values...)})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d series", len(got))
+	}
+	if got[0].Labels.String() != `{__name__="demo", instance="i", job="j"}` {
+		t.Errorf("labels not sorted: %s", got[0].Labels)
+	}
+	v := got[0].Values
+	if v[0] != 1.5 || !math.IsInf(v[1], 1) || !value.IsStaleNaN(v[2]) || !math.IsInf(v[3], -1) || v[4] != 2 {
+		t.Errorf("bad values %v", v)
+	}
+	// Empty label dropped, samples sorted and deduplicated (last wins).
+	if got[1].Labels.String() != `{__name__="unsorted", z="1"}` {
+		t.Errorf("labels: %s", got[1].Labels)
+	}
+	if len(got[1].Timestamps) != 3 || got[1].Timestamps[1] != 2000 || got[1].Values[1] != 9 {
+		t.Errorf("sort/dedup failed: %v %v", got[1].Timestamps, got[1].Values)
+	}
+}
+
+func TestExportWindowShardedCoversEveryNameOnce(t *testing.T) {
+	names := []string{"a", "b.c", "up", "node_cpu_seconds_total", "x+y", "kube_pod_info", "z"}
+	seen := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.URL.Path {
+		case "/api/v1/label/__name__/values":
+			b, _ := json.Marshal(map[string]any{"status": "success", "data": names})
+			_, _ = w.Write(b)
+		case "/api/v1/export":
+			if r.Form.Get("reduce_mem_usage") != "1" {
+				t.Errorf("expected reduce_mem_usage=1")
+			}
+			sel := r.Form.Get("match[]")
+			// Evaluate the shard selector like VM would: anchored regex on __name__.
+			m := regexp.MustCompile(`^\{__name__=~"(.*)"\}$`).FindStringSubmatch(sel)
+			if m == nil {
+				t.Fatalf("unexpected selector %s", sel)
+			}
+			re := regexp.MustCompile("^(?:" + strings.ReplaceAll(m[1], `\\`, `\`) + ")$")
+			for _, n := range names {
+				if re.MatchString(n) {
+					_, _ = io.WriteString(w, `{"metric":{"__name__":"`+n+`"},"values":[1],"timestamps":[1000]}`+"\n")
+				}
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, 0)
+	for _, shards := range []int{2, 3, 16} {
+		clear(seen)
+		err := c.ExportWindowSharded(context.Background(), 0, 2000, shards, func(s *Series) error {
+			seen[s.Labels.Get("__name__")]++
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range names {
+			if seen[n] != 1 {
+				t.Fatalf("shards=%d: %q exported %d times", shards, n, seen[n])
+			}
+		}
+	}
+}
