@@ -1,4 +1,4 @@
-// Generated from github.com/thanos-io/thanos@v0.42.5/pkg/targets/targetspb/rpc.proto by hack/gen-thanospb.py (gogoproto options removed).
+// Generated from github.com/thanos-io/thanos@v0.42.5/pkg/targets/targetspb/rpc.proto by hack/gen-thanospb.py (gogoproto options removed; TargetHealth.UNKNOWN renamed to HEALTH_UNKNOWN).
 // Copyright (c) The Thanos Authors.
 // Licensed under the Apache License 2.0.
 

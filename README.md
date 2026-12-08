@@ -20,23 +20,49 @@ thanos-sidecar does for Prometheus:
   Thanos Query's `/api/v1/rules`, `/alerts`, `/targets` and `/metadata` (and Grafana's metric
   browser and data source rules) keep working.
 
-This combines the strengths of both systems. vmagent and vmsingle scrape and store recent data
-with a small memory footprint, without a Prometheus TSDB head. Thanos keeps providing object
-storage, downsampling, long retention, deduplication across replicas, and a single PromQL
-endpoint for Grafana and other clients. No Thanos Receive is needed.
+This combines the strengths of both systems. VictoriaMetrics scrapes and stores recent data with
+a small memory footprint, without a Prometheus TSDB head (vmsingle can scrape by itself, or receive
+from vmagent). Thanos keeps providing object storage, downsampling, long retention, deduplication
+across replicas, and a single PromQL endpoint for Grafana and other clients. No Thanos Receive is
+needed.
 
 ```
- targets ──► vmagent ──► vmsingle (short retention, e.g. 2d)
-                            ▲  /api/v1/export, /api/v1/series, /api/v1/labels
-               ┌────────────┴─────────────┐
-               │ vm-thanos-bridge         │  external labels, e.g. prometheus_replica=<pod>
-               │  • StoreAPI + InfoAPI    │◄─── Thanos Query ◄── Grafana
-               │  • block shipper         │───► object storage ◄── Store Gateway, Compactor
-               └──────────────────────────┘
+ targets ◄── scrape ── vmsingle ◄─────────── vmalert (rules, alerts)
+                          ▲                      ▲
+        export, series,   │                      │ /api/v1/rules
+        labels, targets,  │                      │
+        metadata          │                      │
+                    ┌─────┴──────────────────────┴─────┐
+                    │ vm-thanos-bridge                 │  external labels,
+                    │ (next to each vmsingle replica)  │  e.g. prometheus_replica=<pod>
+                    └─────┬──────────────────────┬─────┘
+      StoreAPI, InfoAPI,  ▲                      │ 2h blocks
+      Rules, Targets,     │                      ▼
+      Metadata (gRPC)     │                object storage ◄── Compactor
+                          │                      ▲
+  Grafana ──► Thanos Query ────────────► Store Gateway
 ```
 
-Queries keep full PromQL semantics: Thanos Query evaluates PromQL itself and only asks the
-bridge for raw samples, exactly as it does with a sidecar.
+Arrows point from the component that calls or writes to the one it uses. Queries keep full PromQL
+semantics: Thanos Query evaluates PromQL itself and only asks the bridge for raw samples, exactly as
+it does with a sidecar.
+
+## When not to use it
+
+The bridge replaces the sidecar, not every Prometheus feature. Stay with Prometheus if you depend on:
+
+* **Native histograms.** VictoriaMetrics stores classic histograms only. A target exposing a
+  histogram in both forms is stored with its `_bucket` series, so queries written for the native
+  form (as Prometheus stores it with `scrape_native_histograms`) need the classic form.
+* **PromQL semantics in rules.** vmalert evaluates rules with MetricsQL; `rate()` and `increase()`
+  differ in details (no extrapolation). Thanos Ruler, or vmalert querying Thanos Query, keeps PromQL.
+* **Exemplars.** VictoriaMetrics does not store them.
+* **Exact label and series lookups by time.** VictoriaMetrics' index has day granularity, so
+  label values and series from earlier the same day can show up for a shorter range.
+
+See [Limitations](#limitations) for the details and smaller differences. The project is
+experimental: run it next to your existing setup and compare (`vm-thanos-bridge verify` helps)
+before relying on it.
 
 ## How it works
 
@@ -74,49 +100,74 @@ See [Shipping guarantees](#shipping-guarantees) for how duplicates and gaps are 
 ### Scrape configuration from the Prometheus Operator
 
 `vm-thanos-bridge promconfig-sync` turns the configuration the Prometheus Operator generates for a
-`Prometheus` resource (the gzipped Secret) into a vmagent scrape configuration. It removes the
-settings vmagent does not accept (external labels, rule files, storage, ...) and substitutes
-`$(VAR)` placeholders, so vmagent scrapes exactly the targets the operator would configure for
+`Prometheus` resource (the gzipped Secret) into a VictoriaMetrics scrape configuration (for
+vmsingle's `-promscrape.config` or vmagent). It removes the settings VictoriaMetrics does not accept
+(external labels, rule files, storage, ...) and substitutes `$(VAR)` placeholders, so
+VictoriaMetrics scrapes exactly the targets the operator would configure for
 Prometheus: all ServiceMonitors, PodMonitors, Probes and ScrapeConfigs keep working.
+
+## Installation
+
+* **Container image** (linux/amd64, linux/arm64): `ghcr.io/droppers/vm-thanos-bridge:<version>`
+  ([releases](https://github.com/Droppers/vm-thanos-bridge/releases); `latest` follows the newest
+  release).
+* **Binaries** for Linux and macOS (amd64, arm64) on the
+  [releases page](https://github.com/Droppers/vm-thanos-bridge/releases), with checksums.
+* **From source** (Go version in `go.mod`):
+  `go install github.com/Droppers/vm-thanos-bridge/cmd/vm-thanos-bridge@latest`, or `make build`.
+
+`vm-thanos-bridge version` prints the version; the `vmbridge_build_info` metric exposes it too.
 
 ## Getting started
 
+* **Try it on one machine:** [examples/docker-compose](examples/docker-compose) runs VictoriaMetrics,
+  vmalert, the bridge and Thanos with Docker Compose; the first blocks reach the bucket within
+  ~15 minutes.
+* **Kubernetes:** [examples/kubernetes](examples/kubernetes) deploys two replicas next to an
+  existing Thanos installation.
+
 ### Requirements
 
-* VictoriaMetrics single-node (tested with v1.157.0) and vmagent.
+* VictoriaMetrics single-node (tested with v1.157.0), scraping by itself (`-promscrape.config`) or
+  fed by vmagent. vmalert (same version) for rules and alerts.
 * Thanos Query, Store Gateway and Compactor (tested with v0.42.x).
 * Object storage supported by [thanos-io/objstore](https://github.com/thanos-io/objstore)
   (S3, GCS, Azure Blob, ...), configured in the same format as for the Thanos sidecar.
 
 ### Running
 
-Run the bridge in the same pod as vmsingle, with a persistent volume for its working directory.
-For high availability, run two or more replicas (each with its own vmagent, vmsingle and bridge)
-that scrape the same targets and differ only in their replica label.
+Run the bridge in the same pod as VictoriaMetrics (and vmalert), with a persistent volume for its
+working directory. For high availability, run two or more replicas that scrape the same targets and
+differ only in their replica label.
 
 ```sh
 vm-thanos-bridge run \
   --vm.url=http://localhost:8428 \
+  --rules.url=http://localhost:8880 \
   --label=prometheus_replica=$(POD_NAME) \
-  --replica-label=prometheus_replica \
   --objstore.config-file=/etc/thanos/objstore.yaml \
   --shipper.dir=/data/vmbridge \
   --store.retention=48h
 ```
 
-Configure vmsingle with a `-retentionPeriod` a little longer than `--store.retention`, and keep
-`--shipper.max-catch-up` below it.
+Configure VictoriaMetrics with a `-retentionPeriod` a little longer than `--store.retention`, and
+keep `--shipper.max-catch-up` below it. Targets and metadata are read from `--vm.url`; when vmagent
+scrapes, add `--targets.url=http://localhost:8429`.
 
-Register the bridge with Thanos Query like a sidecar, and deduplicate on the replica label:
+Register the bridge with Thanos Query like a sidecar, and deduplicate on the replica label, at query
+time and in the Compactor. Use the Compactor's penalty algorithm: its default merge interleaves the
+samples of the replicas, which can make counters go down in compacted data.
 
 ```sh
 thanos query \
-  --endpoint=dnssrv+_grpc._tcp.vm-replicas-headless.monitoring.svc.cluster.local \
+  --endpoint=dnssrv+_grpc._tcp.vm.monitoring.svc.cluster.local \
   --query.replica-label=prometheus_replica \
   ...
+thanos compact \
+  --deduplication.replica-label=prometheus_replica \
+  --deduplication.func=penalty \
+  ...
 ```
-
-A container image can be built with `make image` (see [Development](#development)).
 
 ## Configuration
 
@@ -162,7 +213,7 @@ A container image can be built with `make image` (see [Development](#development
 ### Other commands
 
 * `vm-thanos-bridge promconfig-sync --in=<prometheus.yaml.gz> --out=<scrape.yaml> [--env NAME=VALUE] [--once]`
-  keeps a vmagent scrape configuration in sync with the operator-generated Prometheus
+  keeps a VictoriaMetrics scrape configuration in sync with the operator-generated Prometheus
   configuration (default interval 30s; `--once` for init containers).
 * `vm-thanos-bridge build-block --vm.url=... --mint=... --maxt=... --label=... [--objstore.config-file=...]`
   builds (and optionally uploads) a block for one window and prints its statistics as JSON.
@@ -206,6 +257,8 @@ A container image can be built with `make image` (see [Development](#development
 | `vmbridge_store_coalesced_requests_total` | Series() calls served by a sibling shard's export |
 | `vmbridge_store_sort_spill_runs_total` | Sorted runs spilled to disk by Series() |
 | `vmbridge_store_merged_fragments_total` | Series fragments merged from `reduce_mem_usage` exports |
+| `vmbridge_sidecar_api_requests_total{api,result}` | Rules, Targets and Metadata API requests |
+| `vmbridge_build_info{version,revision,goversion}` | Build information (always 1) |
 
 Suggested alerts: `vmbridge_shipper_oldest_unshipped_window_age_seconds > 4 * 3600`, and any
 increase of `vmbridge_shipper_windows_total{result="abandoned"}`.
@@ -280,16 +333,37 @@ Bridge memory grows with label cardinality (index symbols and postings), not wit
 
 ## Compatibility
 
-The bridge depends only on documented contracts, not on Thanos' Go packages:
+Tested with:
 
-* the StoreAPI/InfoAPI protobuf definitions (Go code generated from Thanos v0.42.5's `.proto` files
-  with protobuf-go; `make proto` regenerates them),
-* the Prometheus TSDB block format and Thanos' `meta.json`,
-* the object storage layout read by Store Gateway and Compactor.
+| Component | Versions |
+|---|---|
+| VictoriaMetrics single-node, vmalert, vmagent | v1.157.0 |
+| Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.4, v0.42.5 |
+| Prometheus Operator configuration (`promconfig-sync`) | the `prometheus.yaml.gz` secret format of current releases |
 
-Go dependencies are limited to `prometheus/prometheus` (TSDB index and chunk writers, labels) and
-`thanos-io/objstore`. Bridge-built blocks pass `thanos tools bucket verify` and go through
-compaction and downsampling with a strict compactor (`make e2e`).
+The bridge depends only on documented contracts, not on Thanos' or VictoriaMetrics' Go packages:
+
+* **VictoriaMetrics:** `/api/v1/export` (JSON lines; `null` for staleness markers;
+  `reduce_mem_usage`), `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`,
+  `/api/v1/targets`, `/api/v1/metadata` and `/health`; vmalert's `/api/v1/rules`.
+* **Thanos:** the StoreAPI, InfoAPI, Rules, Targets and Metadata protobuf definitions (Go code
+  generated from Thanos v0.42.5's `.proto` files with protobuf-go; `make proto` regenerates them),
+  the Prometheus TSDB block format with Thanos' `meta.json`, and the object storage layout read by
+  Store Gateway and Compactor.
+* Go dependencies are limited to `prometheus/prometheus` (TSDB index and chunk writers, labels) and
+  `thanos-io/objstore`.
+
+Blocks are standard Thanos blocks: once uploaded, they stay readable whatever happens to the bridge.
+Bridge-built blocks pass `thanos tools bucket verify` and go through compaction and downsampling
+with a strict compactor (`make e2e`).
+
+Newer Thanos and VictoriaMetrics versions usually keep these contracts (Thanos' protobuf changes are
+additive). If one changes, the bridge needs an update; `make smoke` and `make e2e` test the pinned
+versions above.
+
+Versioning follows [Semantic Versioning](https://semver.org/). Before 1.0, minor releases may
+change flags, metrics and the shipper's state format; [CHANGELOG.md](CHANGELOG.md) lists such
+changes with upgrade notes.
 
 ## Limitations
 
@@ -311,6 +385,10 @@ compaction and downsampling with a strict compactor (`make e2e`).
   independent of their order: a value beats a staleness marker, then the larger value wins.
 * **Late samples.** Samples arriving after their window has been shipped remain in VictoriaMetrics
   only.
+* **Label and series APIs.** VictoriaMetrics' index has day granularity: `SkipChunks` series
+  lookups, label names and label values can include series that only have samples earlier the same
+  day (Thanos Query's `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`). Data
+  queries are not affected.
 * **Exemplars.** VictoriaMetrics does not store exemplars; the Exemplars API is not implemented.
 * **Targets.** With `-promscrape.dropOriginalLabels` (saves memory with many dropped targets),
   VictoriaMetrics reports neither discovered labels nor dropped targets. Thanos Query's target
@@ -324,6 +402,7 @@ make test         # unit tests
 make build        # bin/vm-thanos-bridge and bin/loadgen (synthetic data generator)
 make image        # container image for the host architecture
 make push REGISTRY=ghcr.io/<you> TAG=<tag>   # multi-arch image
+make dist         # release archives for linux/darwin, amd64/arm64, with checksums
 make smoke        # Docker + Thanos on PATH: query live samples and shipped blocks
 make e2e          # Docker: synthetic data → bridge blocks → Thanos compactor → bucket verify
 make shardcheck   # compare the sharding hash with Thanos' implementation
@@ -333,6 +412,11 @@ make proto        # regenerate pkg/thanospb from a pinned Thanos version
 `make e2e` ships three days of 20k series as 2h blocks, runs a one-shot Thanos v0.42.4 compactor
 that halts on any error (compaction to 8h and 48h blocks, 5m downsampling), verifies the bucket, and
 checks that every sample arrived.
+
+To release, move the `Unreleased` entries in [CHANGELOG.md](CHANGELOG.md) under the new version
+and push a tag `vX.Y.Z`: the [release workflow](.github/workflows/release.yml) tests, builds the
+archives, pushes the multi-arch image to `ghcr.io` and creates the GitHub release with the
+changelog section as notes.
 
 [GitHub Actions](https://github.com/Droppers/vm-thanos-bridge/actions/workflows/ci.yml) runs
 Go vet, race-enabled tests, and `make smoke` on pull requests and pushes to `main`.

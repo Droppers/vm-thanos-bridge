@@ -4,8 +4,11 @@ Copyright 2026 The vm-thanos-bridge Authors
 This product includes software developed at The Thanos Authors
 (https://github.com/thanos-io/thanos), licensed under the Apache License 2.0:
   - proto/*.proto and the code generated from them in pkg/thanospb are derived
-    from Thanos' StoreAPI/InfoAPI protobuf definitions (v0.42.5), with
-    gogoproto options removed;
+    from Thanos' StoreAPI, InfoAPI, Rules, Targets and Metadata protobuf
+    definitions (v0.42.5), with gogoproto options removed and, in the Targets
+    definitions, the enum value TargetHealth.UNKNOWN renamed to HEALTH_UNKNOWN
+    (it clashes with AlertState.UNKNOWN when compiled together; the wire format
+    is unchanged);
   - pkg/shard reimplements the vertical query sharding hash of Thanos'
     storepb.ShardMatcher.
 

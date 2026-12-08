@@ -64,7 +64,8 @@ for f in FILES:
         # wire, so renaming the value in our copy is safe.
         s, n = re.subn(r'(\n\s*)UNKNOWN(\s*=\s*2;)', r'\1HEALTH_UNKNOWN\2', s)
         assert n == 1, "TargetHealth.UNKNOWN not found"
-    s = f"// Generated from github.com/thanos-io/thanos@{version}/pkg/{f} by hack/gen-thanospb.py (gogoproto options removed).\n" + s
+    changes = "gogoproto options removed" + ("; TargetHealth.UNKNOWN renamed to HEALTH_UNKNOWN" if f == "targets/targetspb/rpc.proto" else "")
+    s = f"// Generated from github.com/thanos-io/thanos@{version}/pkg/{f} by hack/gen-thanospb.py ({changes}).\n" + s
     out = os.path.join(dst_root, DEST[f])
     os.makedirs(os.path.dirname(out), exist_ok=True)
     open(out, "w").write(s)
