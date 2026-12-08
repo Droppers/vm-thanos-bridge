@@ -1,0 +1,71 @@
+name: Release
+
+# Push a tag like v0.1.0 (with a matching "## [0.1.0]" section in CHANGELOG.md) to publish:
+# binaries (linux/darwin, amd64/arm64) on a GitHub release and a multi-arch image on ghcr.io.
+# Tags with a suffix (v0.2.0-rc.1) become pre-releases and don't move the "latest" image tag.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # GitHub release
+  packages: write # ghcr.io image
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    name: Image and GitHub release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="${VERSION#v}" '/^## \[/ { f = (index($0, "## [" v "]") == 1); next } f' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error::CHANGELOG.md has no section '## [${VERSION#v}]'"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Binaries
+        run: make dist VERSION="$VERSION"
+      - name: Image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(-t "$image:$VERSION")
+          if [[ "$VERSION" != *-* ]]; then tags+=(-t "$image:latest"); fi
+          make linux VERSION="$VERSION"
+          # The Dockerfile only copies the cross-compiled binaries: no emulation needed.
+          docker buildx create --use --driver docker-container
+          source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" \
+            --label "org.opencontainers.image.source=$source" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --annotation "index:org.opencontainers.image.source=$source" \
+            --annotation "index:org.opencontainers.image.description=Thanos sidecar for VictoriaMetrics" \
+            .
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" dist/*.tar.gz dist/checksums.txt \
+            --title "$VERSION" --notes-file release-notes.md "${flags[@]}"

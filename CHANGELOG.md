@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and versions follow [Semantic Versioning](https://semver.org/). Before 1.0, minor versions may change flags,
+metrics and the shipper state format; such changes are listed under **Changed** with upgrade notes.
+
+To release: rename `Unreleased` to the new version with the date, then push a tag `vX.Y.Z`
+(see `.github/workflows/release.yml`).
+
+## [Unreleased]
+
+First public release.
+
+### Added
+
+- `run`: serves recent data from a VictoriaMetrics single-node instance over the Thanos StoreAPI and
+  InfoAPI (matchers, time ranges, `WithoutReplicaLabels`, server-side vertical sharding, limits,
+  `SkipChunks`, label names and values). The shards of a vertically sharded query share one export.
+- `run`: ships every closed window (2h by default) as a Thanos-compatible TSDB block to object
+  storage. State survives restarts, the bucket is scanned so overlapping blocks are never uploaded,
+  failures back off, replicas can build at staggered times, and windows are handed off to Store
+  Gateway with a grace period. Chunks are cut per block window, so during the hand-off the bridge
+  and Store Gateway return byte-identical chunks.
+- `run`: Thanos Rules (rules and alerts from vmalert), Targets (vmsingle or vmagent) and Metadata
+  (vmsingle) APIs, like the Thanos sidecar proxies them from Prometheus.
+- `promconfig-sync`: keeps a VictoriaMetrics scrape configuration in sync with the Prometheus
+  Operator's generated configuration.
+- `build-block`: builds (and optionally uploads) the block of one window.
+- `verify`: continuous correctness checks, a differential fuzzer (bridge vs Store Gateway on the same
+  windows) and query checks (Thanos Query vs Query Frontend, and vs a reference stack).
+- `version` and the `vmbridge_build_info` metric.

@@ -1,17 +1,19 @@
 IMAGE    ?= vm-thanos-bridge
 TAG      ?= dev
 REGISTRY ?=
+VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: test build linux image push proto shardcheck smoke e2e
+.PHONY: test build linux image push dist proto shardcheck smoke e2e
 test:
 	go test ./...
 
 build:
-	go build -o bin/vm-thanos-bridge ./cmd/vm-thanos-bridge
+	go build -ldflags='-X main.version=$(VERSION)' -o bin/vm-thanos-bridge ./cmd/vm-thanos-bridge
 	go build -o bin/loadgen ./cmd/loadgen
 
 linux:
-	for a in amd64 arm64; do CGO_ENABLED=0 GOOS=linux GOARCH=$$a go build -trimpath -ldflags='-s -w' -o bin/vm-thanos-bridge-linux-$$a ./cmd/vm-thanos-bridge; done
+	for a in amd64 arm64; do CGO_ENABLED=0 GOOS=linux GOARCH=$$a go build -trimpath -ldflags='$(LDFLAGS)' -o bin/vm-thanos-bridge-linux-$$a ./cmd/vm-thanos-bridge; done
 
 # Image for the host architecture (binaries are cross-compiled on the host, see Dockerfile).
 image: linux
@@ -21,6 +23,16 @@ image: linux
 push: linux
 	@test -n "$(REGISTRY)" || (echo "set REGISTRY" && exit 1)
 	docker buildx build --platform linux/amd64,linux/arm64 -t $(REGISTRY)/$(IMAGE):$(TAG) --push .
+
+# Release archives (linux/darwin, amd64/arm64) with LICENSE, NOTICE and README, plus checksums.
+dist:
+	rm -rf dist && mkdir -p dist
+	for os in linux darwin; do for a in amd64 arm64; do \
+	  d=vm-thanos-bridge-$(VERSION)-$$os-$$a; mkdir -p dist/$$d && \
+	  CGO_ENABLED=0 GOOS=$$os GOARCH=$$a go build -trimpath -ldflags='$(LDFLAGS)' -o dist/$$d/vm-thanos-bridge ./cmd/vm-thanos-bridge && \
+	  cp LICENSE NOTICE README.md dist/$$d/ && tar -C dist -czf dist/$$d.tar.gz $$d && rm -rf dist/$$d || exit 1; \
+	done; done
+	cd dist && shasum -a 256 *.tar.gz > checksums.txt
 
 # Regenerate pkg/thanospb from Thanos' .proto files (needs bin/buf, bin/protoc-gen-go, bin/protoc-gen-go-grpc):
 #   GOBIN=$PWD/bin go install github.com/bufbuild/buf/cmd/buf@latest google.golang.org/protobuf/cmd/protoc-gen-go@latest google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest

@@ -101,7 +101,7 @@ func loadBucket(logger log.Logger, file, inline string) (objstore.Bucket, error)
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vm-thanos-bridge <run|promconfig-sync|build-block|verify> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: vm-thanos-bridge <run|promconfig-sync|build-block|verify|version> [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -114,6 +114,8 @@ func main() {
 		err = cmdBuildBlock(os.Args[2:])
 	case "verify":
 		err = cmdVerify(os.Args[2:])
+	case "version", "--version", "-version":
+		fmt.Printf("vm-thanos-bridge %s (revision %s, %s)\n", version, revision(), runtime.Version())
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -203,6 +205,7 @@ func cmdRun(args []string) error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	registerBuildInfo(reg)
 
 	vmc, err := vm.New(*vmURL, *vmTimeout)
 	if err != nil {
@@ -290,7 +293,7 @@ func cmdRun(args []string) error {
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(srv, hs)
 	go func() { errc <- srv.Serve(lis) }()
-	level.Info(logger).Log("msg", "StoreAPI listening", "addr", *grpcAddr, "external_labels", ext.String(), "extra_upload_delay", extraDelay)
+	level.Info(logger).Log("msg", "StoreAPI listening", "version", version, "addr", *grpcAddr, "external_labels", ext.String(), "extra_upload_delay", extraDelay)
 
 	// HTTP.
 	mux := http.NewServeMux()

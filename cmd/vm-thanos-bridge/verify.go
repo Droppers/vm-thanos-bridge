@@ -72,6 +72,7 @@ func cmdVerify(args []string) error {
 	logger := newLogger(*logLevel)
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	registerBuildInfo(reg)
 	ctx, cancel := signalContext()
 	defer cancel()
 	mux := http.NewServeMux()
