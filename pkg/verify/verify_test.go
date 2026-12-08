@@ -384,3 +384,50 @@ func TestParseQueriesAndComparePoints(t *testing.T) {
 		t.Fatalf("dropLabels: %v", d)
 	}
 }
+
+func TestQueryChecks(t *testing.T) {
+	// Query returns a deduplicated (1.0) or raw (two replicas) result; the frontend
+	// must be compared without dedup, the reference with dedup and a tolerance.
+	resp := func(w http.ResponseWriter, series ...string) {
+		fmt.Fprintf(w, `{"status":"success","warnings":["PromQL info: ignored annotation"],"data":{"resultType":"matrix","result":[%s]}}`, strings.Join(series, ","))
+	}
+	ser := func(replica, v string) string {
+		return fmt.Sprintf(`{"metric":{"job":"a","prometheus_replica":%q},"values":[[1000,%q],[1060,%q]]}`, replica, v, v)
+	}
+	var frontendDedup []string
+	query := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("dedup") == "false" {
+			resp(w, ser("vmx-0", "1"), ser("vmx-1", "1.5"))
+			return
+		}
+		resp(w, `{"metric":{"job":"a"},"values":[[1000,"1"],[1060,"1"]]}`)
+	}))
+	defer query.Close()
+	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		frontendDedup = append(frontendDedup, r.Form.Get("dedup"))
+		resp(w, ser("vmx-0", "1"), ser("vmx-1", "1.5"))
+	}))
+	defer frontend.Close()
+	reference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp(w, `{"metric":{"job":"a","prometheus":"x"},"values":[[1000,"1.01"],[1060,"1.01"]]}`)
+	}))
+	defer reference.Close()
+	qc := NewQueryChecker(QueryOptions{QueryURL: query.URL, FrontendURL: frontend.URL, ReferenceURL: reference.URL,
+		Queries: []Query{{Expr: "up", Tol: 0.02}}, Step: time.Minute, DropLabels: []string{"prometheus_replica", "prometheus"}},
+		log.NewNopLogger(), prometheus.NewRegistry())
+	res := qc.Round(context.Background(), time.UnixMilli(1_000_000))
+	if len(res) != 1 || res[0].Frontend == nil || res[0].Reference == nil {
+		t.Fatalf("results: %+v", res)
+	}
+	if f := res[0].Frontend; f.Error != "" || f.BadPoints != 0 || f.Points != 4 {
+		t.Errorf("frontend: %+v", f)
+	}
+	if r := res[0].Reference; r.Error != "" || r.BadPoints != 0 || r.Points != 2 || r.MaxRelDiff == 0 {
+		t.Errorf("reference: %+v", r)
+	}
+	if len(frontendDedup) != 1 || frontendDedup[0] != "false" {
+		t.Errorf("frontend must be queried with dedup=false, got %v", frontendDedup)
+	}
+}

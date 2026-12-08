@@ -63,8 +63,13 @@ func ParseQueries(r io.Reader, defaultTol float64) ([]Query, error) {
 
 // QueryOptions configures the query checks.
 type QueryOptions struct {
-	QueryURL     string // Thanos Query of the stack under test
-	FrontendURL  string // its Query Frontend ("" = skip that check)
+	QueryURL string // Thanos Query of the stack under test
+	// FrontendURL is the Query Frontend ("" = skip that check). Both sides are
+	// queried with dedup=false: penalty deduplication of HA replicas depends on
+	// where a (sub)query starts, so with dedup a split query legitimately differs
+	// (the Prometheus stack shows the same). Without dedup the frontend does not
+	// cache, so this checks splitting and sharding exactly.
+	FrontendURL  string
 	ReferenceURL string // Thanos Query of the reference stack ("" = skip that check)
 	Queries      []Query
 	Range        time.Duration // default 6h
@@ -174,12 +179,14 @@ func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
 	var out []QueryResult
 	for _, q := range c.opts.Queries {
 		qr := QueryResult{Query: q.Expr}
-		vmx, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil)
+		vmx, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil, nil)
 		if c.opts.FrontendURL != "" {
-			qr.Frontend = c.check(ctx, "frontend", q, vmx, err, start, end, c.opts.FrontendURL, nil, -1)
+			noDedup := url.Values{"dedup": {"false"}}
+			raw, rawErr := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil, noDedup)
+			qr.Frontend = c.check(ctx, "frontend", q, raw, rawErr, start, end, c.opts.FrontendURL, nil, -1, noDedup)
 		}
 		if c.opts.ReferenceURL != "" {
-			qr.Reference = c.check(ctx, "reference", q, vmx, err, start, end, c.opts.ReferenceURL, c.opts.DropLabels, q.Tol)
+			qr.Reference = c.check(ctx, "reference", q, vmx, err, start, end, c.opts.ReferenceURL, c.opts.DropLabels, q.Tol, nil)
 		}
 		out = append(out, qr)
 	}
@@ -192,13 +199,13 @@ func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
 
 // check compares vmx's result with the other endpoint's (tol < 0: exact).
 func (c *QueryChecker) check(ctx context.Context, check string, q Query, vmx matrix, vmxErr error, start, end int64,
-	other string, drop []string, tol float64) *PointResult {
+	other string, drop []string, tol float64, params url.Values) *PointResult {
 	if vmxErr != nil {
 		c.checks.WithLabelValues(check, "error").Inc()
 		level.Warn(c.logger).Log("msg", "query failed", "check", check, "endpoint", "query", "query", q.Expr, "err", vmxErr)
 		return &PointResult{Error: "vmx: " + vmxErr.Error()}
 	}
-	m, err := c.rangeQuery(ctx, check, other, q.Expr, start, end, drop)
+	m, err := c.rangeQuery(ctx, check, other, q.Expr, start, end, drop, params)
 	if err != nil {
 		c.checks.WithLabelValues(check, "error").Inc()
 		level.Warn(c.logger).Log("msg", "query failed", "check", check, "query", q.Expr, "err", err)
@@ -248,8 +255,11 @@ func seriesKey(lbls map[string]string) string {
 	return string(b)
 }
 
-func (c *QueryChecker) rangeQuery(ctx context.Context, endpoint, base, expr string, start, end int64, drop []string) (matrix, error) {
+func (c *QueryChecker) rangeQuery(ctx context.Context, endpoint, base, expr string, start, end int64, drop []string, params url.Values) (matrix, error) {
 	form := url.Values{"query": {expr}, "start": {fmtSec(start)}, "end": {fmtSec(end)}, "step": {fmtSec(c.opts.Step.Milliseconds())}}
+	for k, v := range params {
+		form[k] = v
+	}
 	t0 := time.Now()
 	defer func() { c.duration.WithLabelValues(endpoint).Observe(time.Since(t0).Seconds()) }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/api/v1/query_range", strings.NewReader(form.Encode()))
@@ -284,8 +294,14 @@ func (c *QueryChecker) rangeQuery(ctx context.Context, endpoint, base, expr stri
 	if r.Status != "success" {
 		return nil, fmt.Errorf("%s: %s", resp.Status, r.Error)
 	}
-	if len(r.Warnings) > 0 {
-		return nil, fmt.Errorf("partial result: %s", strings.Join(r.Warnings, "; "))
+	var partial []string
+	for _, w := range r.Warnings {
+		if !strings.HasPrefix(w, "PromQL info:") && !strings.HasPrefix(w, "PromQL warning:") { // annotations, not missing data
+			partial = append(partial, w)
+		}
+	}
+	if len(partial) > 0 {
+		return nil, fmt.Errorf("partial result: %s", strings.Join(partial, "; "))
 	}
 	m := matrix{}
 	for _, s := range r.Data.Result {

@@ -29,9 +29,10 @@ type FuzzOptions struct {
 	// ExternalLabels of the replica under test. Every request matches them, so
 	// the reference (Store Gateway) only answers from that replica's blocks.
 	ExternalLabels labels.Labels
-	// MaxSeries: requests selecting more series are re-rolled (default 5000).
+	// MaxSeries: requests selecting more series are re-rolled (default 2000). The
+	// count is itself limited, so broad matchers stay cheap for the reference.
 	MaxSeries int
-	// MaxSamples: the time range is shrunk to stay below this estimate (default 2M).
+	// MaxSamples: the time range is shrunk to stay below this estimate (default 1M).
 	MaxSamples int64
 	// ScrapeInterval is used for the sample estimate (default 30s).
 	ScrapeInterval time.Duration
@@ -49,10 +50,10 @@ type FuzzOptions struct {
 
 func (o *FuzzOptions) defaults() {
 	if o.MaxSeries <= 0 {
-		o.MaxSeries = 5000
+		o.MaxSeries = 2000
 	}
 	if o.MaxSamples <= 0 {
-		o.MaxSamples = 2_000_000
+		o.MaxSamples = 1_000_000
 	}
 	if o.ScrapeInterval <= 0 {
 		o.ScrapeInterval = 30 * time.Second
@@ -101,7 +102,7 @@ type Fuzzer struct {
 
 	mu       sync.Mutex
 	blocks   []interval // time ranges of the replica's blocks in the reference
-	coverage []interval // blocks within [now-MaxAge, now-1m]: requests are drawn from these
+	coverage []interval // blocks within [now-MaxAge, now-1m] without the oldest window: requests are drawn from these
 	covAt    time.Time
 	reports  []Report
 }
@@ -208,6 +209,11 @@ func (f *Fuzzer) RefreshCoverage(ctx context.Context) error {
 		blocks = append(blocks, iv)
 	}
 	lo, hi := now.Add(-f.opts.MaxAge).UnixMilli(), now.Add(-time.Minute).UnixMilli()
+	if len(blocks) > 0 {
+		// The oldest window is the next one Store Gateway drops (24h after its
+		// deletion mark): a request drawn from it could race with that.
+		lo = max(lo, blocks[0].min+f.opts.ChunkWindow.Milliseconds())
+	}
 	var merged []interval
 	var total int64
 	for _, b := range blocks {
@@ -235,7 +241,7 @@ func (f *Fuzzer) coverageSnapshot() ([]interval, time.Time) {
 // Run runs cases until ctx is done, pausing between them.
 func (f *Fuzzer) Run(ctx context.Context, pause time.Duration) {
 	for ctx.Err() == nil {
-		if _, at := f.coverageSnapshot(); time.Since(at) > 5*time.Minute {
+		if _, at := f.coverageSnapshot(); time.Since(at) > time.Minute {
 			if err := f.RefreshCoverage(ctx); err != nil {
 				level.Warn(f.logger).Log("msg", "coverage refresh failed", "err", err)
 				sleep(ctx, 30*time.Second)
@@ -612,6 +618,33 @@ func (f *Fuzzer) series(ctx context.Context, side string, c thanospb.StoreClient
 	return set, err
 }
 
+// countSeries counts the reference's series for the matchers, up to MaxSeries+1
+// (a limited request keeps broad matchers cheap for Store Gateway).
+func (f *Fuzzer) countSeries(ctx context.Context, mint, maxt int64, ms []*thanospb.LabelMatcher) (int, error) {
+	set, err := f.series(ctx, "reference", f.ref, &thanospb.SeriesRequest{MinTime: mint, MaxTime: maxt, Matchers: ms,
+		SkipChunks: true, Limit: int64(f.opts.MaxSeries) + 1, PartialResponseStrategy: thanospb.PartialResponseStrategy_ABORT})
+	if err != nil {
+		return 0, err
+	}
+	return len(set.series), nil
+}
+
+// boundedMatchers draws matchers selecting at most MaxSeries series (several
+// attempts, then only the external labels and the metric name).
+func (f *Fuzzer) boundedMatchers(ctx context.Context, in *caseInput) ([]*thanospb.LabelMatcher, error) {
+	for range 5 {
+		ms := f.matchers(in)
+		n, err := f.countSeries(ctx, in.mint, in.maxt, ms)
+		if err != nil {
+			return nil, err
+		}
+		if n <= f.opts.MaxSeries {
+			return ms, nil
+		}
+	}
+	return append([]*thanospb.LabelMatcher{eq(labels.MetricName, in.metric)}, f.extMatchers()...), nil
+}
+
 func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 	const api0 = "series"
 	// Draw requests until one selects a manageable number of series.
@@ -629,12 +662,9 @@ func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 			return f.skipped(api0, err.Error())
 		}
 		ms = f.matchers(in)
-		count, err := f.series(ctx, "reference", f.ref, &thanospb.SeriesRequest{MinTime: in.mint, MaxTime: in.maxt, Matchers: ms,
-			SkipChunks: true, PartialResponseStrategy: thanospb.PartialResponseStrategy_ABORT})
-		if err != nil {
+		if n, err = f.countSeries(ctx, in.mint, in.maxt, ms); err != nil {
 			return f.skipped(api0, "count: "+err.Error())
 		}
-		n = len(count.series)
 		if n > f.opts.MaxSeries || (n == 0 && !f.chance(0.2)) {
 			continue
 		}
@@ -745,7 +775,9 @@ func (f *Fuzzer) labelNamesCase(ctx context.Context, cov []interval) *Report {
 	req := &thanospb.LabelNamesRequest{Start: in.mint, End: in.maxt, WithoutReplicaLabels: f.withoutReplica(0.3),
 		PartialResponseStrategy: thanospb.PartialResponseStrategy_ABORT}
 	if f.chance(0.7) {
-		req.Matchers = f.matchers(in)
+		if req.Matchers, err = f.boundedMatchers(ctx, in); err != nil {
+			return f.skipped(api, "count: "+err.Error())
+		}
 	} else {
 		req.Matchers = f.extMatchers()
 	}
@@ -807,7 +839,9 @@ func (f *Fuzzer) labelValuesCase(ctx context.Context, cov []interval) *Report {
 		req.Label = nonexistent
 	}
 	if f.chance(0.7) {
-		req.Matchers = f.matchers(in)
+		if req.Matchers, err = f.boundedMatchers(ctx, in); err != nil {
+			return f.skipped(api, "count: "+err.Error())
+		}
 	} else {
 		req.Matchers = f.extMatchers()
 	}

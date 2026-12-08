@@ -169,9 +169,11 @@ A container image can be built with `make image` (see [Development](#development
     answers must match sample for sample, and chunks byte for byte. Known differences (VictoriaMetrics'
     day-granular series index, values rounded differently after merges) are counted separately.
   * **Query checks** (`--query.url`, `--query.frontend-url`, `--query.reference-url`,
-    `--query.file`): range queries through Thanos Query must equal Query Frontend's exactly, and stay
-    within a per-query tolerance (`# tol=0.05` in the query file) of a reference stack such as
-    Prometheus with the Thanos sidecar.
+    `--query.file`): range queries through Thanos Query must equal Query Frontend's exactly (both
+    with `dedup=false`: penalty deduplication of HA replicas depends on where a split query starts,
+    and the frontend does not cache such requests), and stay within a per-query tolerance
+    (`# tol=0.05` in the query file) of a reference stack such as Prometheus with the Thanos sidecar.
+    Avoid queries selecting every series: uncached and sharded, they are expensive for Store Gateway.
 
 ## Monitoring
 
