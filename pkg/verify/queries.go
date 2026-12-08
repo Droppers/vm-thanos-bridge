@@ -69,15 +69,20 @@ type QueryOptions struct {
 	// where a (sub)query starts, so with dedup a split query legitimately differs
 	// (the Prometheus stack shows the same). Without dedup the frontend does not
 	// cache, so this checks splitting and sharding exactly.
-	FrontendURL  string
-	ReferenceURL string // Thanos Query of the reference stack ("" = skip that check)
-	Queries      []Query
-	Range        time.Duration // default 6h
-	Step         time.Duration // default 60s
-	Offset       time.Duration // end = now - Offset (default 2m)
-	DropLabels   []string      // ignored when matching series with the reference
-	AbsTol       float64       // default 1e-9
-	Timeout      time.Duration // per query (default 2m)
+	FrontendURL string
+	// FrontendSplitInterval is the frontend's --query-range.split-interval. Query is
+	// split the same way for the comparison: the first range of a (sub)query depends on
+	// its start in Thanos (Prometheus + sidecar shows the same), so only equally split
+	// queries can be compared exactly. 0 = no split.
+	FrontendSplitInterval time.Duration
+	ReferenceURL          string // Thanos Query of the reference stack ("" = skip that check)
+	Queries               []Query
+	Range                 time.Duration // default 6h
+	Step                  time.Duration // default 60s
+	Offset                time.Duration // end = now - Offset (default 2m)
+	DropLabels            []string      // ignored when matching series with the reference
+	AbsTol                float64       // default 1e-9
+	Timeout               time.Duration // per query (default 2m)
 }
 
 // QueryResult is the outcome of one query in the last round.
@@ -182,7 +187,7 @@ func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
 		vmx, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil, nil)
 		if c.opts.FrontendURL != "" {
 			noDedup := url.Values{"dedup": {"false"}}
-			raw, rawErr := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil, noDedup)
+			raw, rawErr := c.splitRangeQuery(ctx, q.Expr, start, end, noDedup)
 			qr.Frontend = c.check(ctx, "frontend", q, raw, rawErr, start, end, c.opts.FrontendURL, nil, -1, noDedup)
 		}
 		if c.opts.ReferenceURL != "" {
@@ -325,6 +330,52 @@ func (c *QueryChecker) rangeQuery(ctx context.Context, endpoint, base, expr stri
 		}
 	}
 	return m, nil
+}
+
+// splitRangeQuery runs a range query on Query split like the frontend splits it
+// and merges the results.
+func (c *QueryChecker) splitRangeQuery(ctx context.Context, expr string, start, end int64, params url.Values) (matrix, error) {
+	out := matrix{}
+	for _, r := range splitRanges(start, end, c.opts.Step.Milliseconds(), c.opts.FrontendSplitInterval.Milliseconds()) {
+		m, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, expr, r[0], r[1], nil, params)
+		if err != nil {
+			return nil, err
+		}
+		for k, pts := range m {
+			if out[k] == nil {
+				out[k] = map[int64]string{}
+			}
+			for t, v := range pts {
+				out[k][t] = v
+			}
+		}
+	}
+	return out, nil
+}
+
+// splitRanges splits [start, end] like Thanos Query Frontend (splitQuery and
+// nextIntervalBoundary in pkg/queryfrontend/split_by_interval.go).
+func splitRanges(start, end, step, interval int64) [][2]int64 {
+	if interval <= 0 || start >= end {
+		return [][2]int64{{start, end}}
+	}
+	next := func(t int64) int64 {
+		startOfNext := (t/interval + 1) * interval
+		target := startOfNext - (startOfNext-t)%step
+		if target == startOfNext {
+			target -= step
+		}
+		return target
+	}
+	var out [][2]int64
+	for s := start; s < end; s = next(s) + step {
+		e := next(s)
+		if e+step >= end {
+			e = end
+		}
+		out = append(out, [2]int64{s, e})
+	}
+	return out
 }
 
 func fmtSec(ms int64) string { return strconv.FormatFloat(float64(ms)/1000, 'f', -1, 64) }

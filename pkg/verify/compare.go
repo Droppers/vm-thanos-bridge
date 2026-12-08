@@ -47,7 +47,26 @@ const (
 	// background merges can change the exponent and thereby the float64 by an ULP or two.
 	InfoValueULP  = "value_ulp"  // samples a few ULP apart
 	InfoChunksULP = "chunks_ulp" // chunks that differ only by such samples
+	// The decimal mantissa has ~12 significant digits relative to the storage block, so
+	// values much smaller than their block's (e.g. 1e-16 noise of recording rules) lose
+	// digits when a merge changes the block.
+	InfoValuePrecision = "value_precision"
+	// Store Gateway can send a series twice when adding external labels changes the order
+	// of a block's series (its deduplicator only merges adjacent ones); Thanos Query
+	// re-sorts and merges them. Its limit then counts responses, not series.
+	InfoStoreDuplicates = "store_duplicate_series"
 )
+
+// withinPrecision reports whether two values agree within VictoriaMetrics'
+// storage precision: 12 significant digits, or both numerically zero (< 1e-12).
+func withinPrecision(a, b uint64) bool {
+	x, y := math.Float64frombits(a), math.Float64frombits(b)
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		return false
+	}
+	m := max(math.Abs(x), math.Abs(y))
+	return m < 1e-12 || math.Abs(x-y) <= 1e-12*m
+}
 
 // maxULP is the largest float64 distance counted as VictoriaMetrics' rounding.
 const maxULP = 4
@@ -275,6 +294,7 @@ func compareSeries(ref, cand *seriesSet, skipChunks bool, limit int) *Result {
 	r.mismatch(KindDuplicate, "", cand.dups, "%d series sent more than once", cand.dups)
 	r.mismatch(KindBadHash, "", cand.badHash+ref.badHash, "bridge %d, reference %d", cand.badHash, ref.badHash)
 	r.info(InfoStoreUnsorted, ref.unsorted)
+	r.info(InfoStoreDuplicates, ref.dups)
 	r.info(InfoEmptySeries, ref.empty+cand.empty)
 
 	if limit > 0 {
@@ -283,9 +303,12 @@ func compareSeries(ref, cand *seriesSet, skipChunks bool, limit int) *Result {
 		// day-granular index for SkipChunks): only the count is strict.
 		nr, nc := len(ref.series), len(cand.series)
 		bad := nc > limit
-		if skipChunks {
+		switch {
+		case skipChunks:
 			bad = bad || nc < min(nr, limit)
-		} else {
+		case ref.dups > 0: // the reference's limit counted duplicates
+			bad = bad || nc < nr
+		default:
 			bad = bad || nc != nr
 		}
 		if bad {
@@ -316,6 +339,7 @@ func compareSeries(ref, cand *seriesSet, skipChunks bool, limit int) *Result {
 		r.mismatch(KindBridgeOnly, key, d.bridgeOnly, "%d samples only in the bridge, first difference %s", d.bridgeOnly, d.first)
 		r.mismatch(KindValueDiffers, key, d.differs, "%d samples differ, first difference %s", d.differs, d.first)
 		r.info(InfoValueULP, d.ulp)
+		r.info(InfoValuePrecision, d.precision)
 		if d.storeOnly+d.bridgeOnly+d.differs == 0 {
 			bounds, values, ulp := compareChunks(rs.chunks, cs.chunks)
 			r.mismatch(KindChunksBounds, key, bounds, "%d of %d chunks in range start/end elsewhere (bridge %d chunks)", bounds, len(rs.chunks), len(cs.chunks))
@@ -340,8 +364,8 @@ func compareSeries(ref, cand *seriesSet, skipChunks bool, limit int) *Result {
 }
 
 type sampleDiff struct {
-	storeOnly, bridgeOnly, differs, ulp int
-	first                               string // the first difference (not counting ULP ones)
+	storeOnly, bridgeOnly, differs, ulp, precision int
+	first                                          string // the first difference (not counting ULP ones)
 }
 
 // ulpDistance returns how many float64 values lie between a and b (MaxInt for
@@ -380,6 +404,8 @@ func compareSamples(ref, cand []sample) (d sampleDiff) {
 			case ref[i].v == cand[j].v:
 			case u <= maxULP:
 				d.ulp++
+			case withinPrecision(ref[i].v, cand[j].v):
+				d.precision++
 			default:
 				note("t=%d reference %g (%#x), bridge %g (%#x)", ref[i].t, math.Float64frombits(ref[i].v), ref[i].v,
 					math.Float64frombits(cand[j].v), cand[j].v)

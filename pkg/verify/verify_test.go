@@ -324,8 +324,9 @@ func TestFuzzDetectsChunksNotCutPerWindow(t *testing.T) {
 }
 
 func TestCompareSamples(t *testing.T) {
-	a := []sample{{1, 1}, {2, 2}, {3, 3}, {5, 5}}
-	b := []sample{{1, 1}, {2, 9}, {4, 4}, {5, 5}, {6, 6}}
+	f := func(v float64) uint64 { return math.Float64bits(v) }
+	a := []sample{{1, f(1)}, {2, f(2)}, {3, f(3)}, {5, f(5)}}
+	b := []sample{{1, f(1)}, {2, f(9)}, {4, f(4)}, {5, f(5)}, {6, f(6)}}
 	if d := compareSamples(a, b); d.storeOnly != 1 || d.bridgeOnly != 2 || d.differs != 1 || d.first == "" {
 		t.Fatalf("%+v", d)
 	}
@@ -333,6 +334,11 @@ func TestCompareSamples(t *testing.T) {
 	x := math.Float64bits(7.298410401)
 	if d := compareSamples([]sample{{1, x}, {2, x}}, []sample{{1, x - 1}, {2, x + 1}}); d.differs != 0 || d.ulp != 2 {
 		t.Fatalf("ulp: %+v", d)
+	}
+	// Values far below their storage block's magnitude lose digits in VictoriaMetrics.
+	p, q := math.Float64bits(-4.880173e-17), math.Float64bits(-4.88e-17)
+	if d := compareSamples([]sample{{1, p}, {2, math.Float64bits(1)}}, []sample{{1, q}, {2, math.Float64bits(1.001)}}); d.precision != 1 || d.differs != 1 {
+		t.Fatalf("precision: %+v", d)
 	}
 	if u := ulpDistance(math.Float64bits(1), math.Float64bits(-1)); u != math.MaxUint64 {
 		t.Fatalf("sign: %d", u)
@@ -429,5 +435,25 @@ func TestQueryChecks(t *testing.T) {
 	}
 	if len(frontendDedup) != 1 || frontendDedup[0] != "false" {
 		t.Errorf("frontend must be queried with dedup=false, got %v", frontendDedup)
+	}
+}
+
+func TestSplitRangesLikeQueryFrontend(t *testing.T) {
+	const h = int64(3_600_000)
+	// 13:25..19:25 with a 4h split at 16:00: [13:25, 15:59], [16:00, 19:25].
+	got := splitRanges(13*h+25*60_000, 19*h+25*60_000, 60_000, 4*h)
+	want := [][2]int64{{13*h + 25*60_000, 16*h - 60_000}, {16 * h, 19*h + 25*60_000}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if got := splitRanges(0, 10*h, 60_000, 0); len(got) != 1 {
+		t.Fatalf("no split: %v", got)
+	}
+	// Steps not dividing the interval keep the points of the unsplit query.
+	got = splitRanges(1000, 9*h, 7*60_000, 4*h)
+	for i := 1; i < len(got); i++ {
+		if (got[i][0]-1000)%(7*60_000) != 0 || got[i][0] != got[i-1][1]+7*60_000 {
+			t.Fatalf("misaligned split %v", got)
+		}
 	}
 }

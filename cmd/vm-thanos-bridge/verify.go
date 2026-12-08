@@ -53,7 +53,8 @@ func cmdVerify(args []string) error {
 		tmpDir      = fs.String("tmp-dir", os.TempDir()+"/vmverify", "spill dir of the in-process bridge")
 
 		queryURL      = fs.String("query.url", "", "Thanos Query of the stack under test (empty disables the query checks)")
-		frontendURL   = fs.String("query.frontend-url", "", "its Query Frontend (exact comparison with Query)")
+		frontendURL   = fs.String("query.frontend-url", "", "its Query Frontend (exact comparison with Query, both without dedup)")
+		frontendSplit = fs.Duration("query.frontend-split-interval", 4*time.Hour, "the frontend's --query-range.split-interval (Query is split the same way)")
 		referenceURL  = fs.String("query.reference-url", "", "Thanos Query of the reference stack (comparison with tolerance)")
 		queriesFile   = fs.String("query.file", "", "queries, one per line; '# tol=x' sets the tolerance of the next one")
 		defaultTol    = fs.Float64("query.default-tolerance", 0.02, "relative tolerance without '# tol='")
@@ -145,7 +146,7 @@ func cmdVerify(args []string) error {
 		if err != nil {
 			return err
 		}
-		qc := verify.NewQueryChecker(verify.QueryOptions{QueryURL: *queryURL, FrontendURL: *frontendURL, ReferenceURL: *referenceURL,
+		qc := verify.NewQueryChecker(verify.QueryOptions{QueryURL: *queryURL, FrontendURL: *frontendURL, FrontendSplitInterval: *frontendSplit, ReferenceURL: *referenceURL,
 			Queries: qs, Range: *queryRange, Step: *queryStep, Offset: *queryOffset, DropLabels: dropLabels},
 			log.With(logger, "component", "queries"), reg)
 		mux.HandleFunc("/queries", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, qc.Last()) })
