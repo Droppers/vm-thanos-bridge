@@ -19,6 +19,11 @@ VM="$NET-vm"
 AZURITE="$NET-azurite"
 COMPACTOR="$NET-compactor"
 cleanup() {
+  local status=$?
+  if (( status != 0 )); then
+    docker logs --tail 50 "$VM" >&2 || true
+    docker logs --tail 50 "$AZURITE" >&2 || true
+  fi
   docker rm -fv "$VM" "$AZURITE" "$COMPACTOR" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf -- "$WORK"
@@ -32,9 +37,19 @@ docker run -d --name "$VM" --network "$NET" -p 127.0.0.1::8428 victoriametrics/v
   -retentionPeriod=30d -search.latencyOffset=0s -search.maxExportSeries=100000000 >/dev/null
 VM_URL="http://$(docker port "$VM" 8428/tcp)"
 AZURITE_HOST=$(docker port "$AZURITE" 10000/tcp)
-curl -fsS --max-time 2 --retry 20 --retry-connrefused --retry-delay 1 "$VM_URL/health" >/dev/null
+wait_for() {
+  local description=$1 i
+  shift
+  for ((i=0; i<30; i++)); do
+    if "$@"; then return; fi
+    sleep 1
+  done
+  echo "Timed out: $description" >&2
+  return 1
+}
+wait_for 'VictoriaMetrics health' curl -fs --max-time 2 -o /dev/null "$VM_URL/health"
 # Azurite may respond with an HTTP error to this unauthenticated request; only check it is listening.
-curl -sS --max-time 2 --retry 20 --retry-connrefused --retry-delay 1 "http://$AZURITE_HOST/devstoreaccount1" >/dev/null
+wait_for 'Azurite accepting connections' curl -s --max-time 2 -o /dev/null "http://$AZURITE_HOST/devstoreaccount1"
 
 # Public Azurite emulator credentials, not used with real Azure storage.
 CONN='DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;'
