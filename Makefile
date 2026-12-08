@@ -2,7 +2,7 @@ IMAGE    ?= vm-thanos-bridge
 TAG      ?= dev
 REGISTRY ?=
 
-.PHONY: test build linux image push proto shardcheck e2e
+.PHONY: test build linux image push proto shardcheck smoke e2e
 test:
 	go test ./...
 
@@ -31,6 +31,10 @@ proto:
 shardcheck:
 	cd hack/shardcheck && GOFLAGS=-mod=mod go run -tags slicelabels .
 
+# Quick query and shipping check (needs Docker, thanos, curl, jq and Python 3).
+smoke: build
+	bash test/e2e-smoke.sh
+
 # Full Thanos lifecycle with bridge-built blocks (needs docker): compaction, downsampling, bucket verify.
 e2e: build
-	./test/e2e-compaction.sh
+	bash test/e2e-compaction.sh

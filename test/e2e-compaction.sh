@@ -13,54 +13,83 @@ exec > >(tee .e2e/result.txt) 2>&1
 
 SERIES=${SERIES:-20000}
 DAYS=${DAYS:-3}
-NET=bfnet
-CONN_HOST='DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:20000/devstoreaccount1;'
-CONN_NET=${CONN_HOST/127.0.0.1:20000/bf-azurite:10000}
-WORK=.e2e/work
-mkdir -p "$WORK"
-for side in host net; do
-  conn=$CONN_HOST; [ $side = net ] && conn=$CONN_NET
-  printf 'type: AZURE\nconfig:\n  storage_account: devstoreaccount1\n  storage_connection_string: "%s"\n  container: backfill\n' "$conn" > "$WORK/objstore-$side.yaml"
-done
+WORK=$(mktemp -d .e2e/compaction.XXXXXXXX)
+NET="vmbridge-${WORK##*.}"
+VM="$NET-vm"
+AZURITE="$NET-azurite"
+COMPACTOR="$NET-compactor"
+cleanup() {
+  docker rm -fv "$VM" "$AZURITE" "$COMPACTOR" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 
-cleanup() { docker rm -f bf-vm bf-azurite >/dev/null 2>&1 || true; docker network rm $NET >/dev/null 2>&1 || true; }
-cleanup
-docker network create $NET >/dev/null
-docker run -d --name bf-azurite --network $NET -p 20000:10000 mcr.microsoft.com/azure-storage/azurite:3.38.0 \
+docker network create "$NET" >/dev/null
+docker run -d --name "$AZURITE" --network "$NET" -p 127.0.0.1::10000 mcr.microsoft.com/azure-storage/azurite:3.38.0 \
   azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck --disableProductStyleUrl >/dev/null
-docker run -d --name bf-vm --network $NET -p 28428:8428 victoriametrics/victoria-metrics:v1.157.0 \
+docker run -d --name "$VM" --network "$NET" -p 127.0.0.1::8428 victoriametrics/victoria-metrics:v1.157.0 \
   -retentionPeriod=30d -search.latencyOffset=0s -search.maxExportSeries=100000000 >/dev/null
-sleep 4
+VM_URL="http://$(docker port "$VM" 8428/tcp)"
+AZURITE_HOST=$(docker port "$AZURITE" 10000/tcp)
+curl -fsS --max-time 2 --retry 20 --retry-connrefused --retry-delay 1 "$VM_URL/health" >/dev/null
+# Azurite may respond with an HTTP error to this unauthenticated request; only check it is listening.
+curl -sS --max-time 2 --retry 20 --retry-connrefused --retry-delay 1 "http://$AZURITE_HOST/devstoreaccount1" >/dev/null
+
+# Public Azurite emulator credentials, not used with real Azure storage.
+CONN='DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;'
+for side in host net; do
+  endpoint=$AZURITE_HOST
+  if [[ "$side" == net ]]; then endpoint="$AZURITE:10000"; fi
+  printf 'type: AZURE\nconfig:\n  storage_account: devstoreaccount1\n  storage_connection_string: "%sBlobEndpoint=http://%s/devstoreaccount1;"\n  container: backfill\n' "$CONN" "$endpoint" > "$WORK/objstore-$side.yaml"
+done
 
 # Window: DAYS days, ending at the last 2h boundary before now-3h.
 END=$(( ( $(date +%s) - 3*3600 ) / 7200 * 7200 ))
 START=$(( END - DAYS*86400 ))
-iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+iso() { python3 -c 'from datetime import datetime, timezone; import sys; print(datetime.fromtimestamp(int(sys.argv[1]), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"; }
 echo "== importing $SERIES series, $(iso $START) .. $(iso $END), 60s interval"
-bin/loadgen --vm.url=http://127.0.0.1:28428 --series="$SERIES" --start="$(iso $START)" --duration=$((DAYS*24))h --interval=60s --workers=2 | tail -1
-curl -s 127.0.0.1:28428/internal/force_flush; sleep 2
+bin/loadgen --vm.url="$VM_URL" --series="$SERIES" --start="$(iso "$START")" --duration=$((DAYS*24))h --interval=60s --workers=2 | tail -1
+# Give VictoriaMetrics' insert buffer time to hand the samples to storage, then flush.
+sleep 2
+curl -fsS "$VM_URL/internal/force_flush" >/dev/null
 
 echo "== building + uploading $((DAYS*12)) blocks"
 total=0
 for ((t=START; t<END; t+=7200)); do
-  out=$(bin/vm-thanos-bridge build-block --vm.url=http://127.0.0.1:28428 --dir="$WORK/blocks" \
-        --mint="$(iso $t)" --maxt="$(iso $((t+7200)))" --label=prometheus_replica=bf-0 \
-        --objstore.config-file="$WORK/objstore-host.yaml" --keep=false 2>/dev/null)
+  out=$(bin/vm-thanos-bridge build-block --vm.url="$VM_URL" --dir="$WORK/blocks" \
+        --mint="${t}000" --maxt="$((t+7200))000" --label=prometheus_replica=bf-0 \
+        --objstore.config-file="$WORK/objstore-host.yaml" --keep=false)
   s=$(python3 -c 'import sys,json; print(json.loads(sys.argv[1])["samples"])' "$out")
   total=$((total+s))
 done
-echo "   uploaded samples: $total (expected $((SERIES * DAYS * 1440)))"
+expected=$((SERIES * DAYS * 1440))
+echo "   uploaded samples: $total (expected $expected)"
+[[ "$total" -eq "$expected" ]]
 
-TH="docker run --rm --network $NET -v $PWD/$WORK/objstore-net.yaml:/objstore.yaml:ro quay.io/thanos/thanos:v0.42.4"
+TH=(docker run --rm --network "$NET" -v "$PWD/$WORK/objstore-net.yaml:/objstore.yaml:ro")
+IMAGE=quay.io/thanos/thanos:v0.42.4
 echo "== thanos compact (one shot, strict)"
-$TH compact --data-dir=/tmp/compact --objstore.config-file=/objstore.yaml --consistency-delay=0s \
+"${TH[@]}" --name "$COMPACTOR" "$IMAGE" compact --data-dir=/tmp/compact --objstore.config-file=/objstore.yaml --consistency-delay=0s \
   --retention.resolution-raw=14d --retention.resolution-5m=90d --retention.resolution-1h=90d \
-  --compact.concurrency=2 --downsample.concurrency=2 2>&1 | grep -E 'level=(error|warn)|compact blocks|downsampled|halt' | cut -c1-220 || true
+  --compact.concurrency=2 --downsample.concurrency=2
 
 echo "== bucket verify"
-$TH tools bucket verify --objstore.config-file=/objstore.yaml --issues=index_known_issues --issues=overlapped_blocks 2>&1 \
-  | grep -E 'level=(error|warn)|issue|completed' | cut -c1-200
+"${TH[@]}" "$IMAGE" tools bucket verify --objstore.config-file=/objstore.yaml --issues=index_known_issues --issues=overlapped_blocks 2>&1 \
+  | tee "$WORK/verify.log"
+# Some verifiers only log findings rather than returning a failing exit status.
+if grep -Eq 'detected issue|found overlapped blocks' "$WORK/verify.log"; then
+  echo 'Thanos bucket verify reported block issues' >&2
+  exit 1
+fi
 echo "== bucket inspect"
-$TH tools bucket inspect --objstore.config-file=/objstore.yaml 2>&1 | grep -E '^\|' | cut -d'|' -f2-6,9,11,13
-
-cleanup
+"${TH[@]}" "$IMAGE" tools bucket inspect --objstore.config-file=/objstore.yaml --output=tsv | tee "$WORK/inspect.tsv"
+# Four days guarantee a full epoch-aligned 48h compaction range.
+if (( DAYS >= 4 )); then
+  awk -F '\t' 'NR > 1 && $9 > 1 && $12 == "0s" {compacted = 1}
+              NR > 1 && $12 == "5m0s" {downsampled = 1}
+              END {exit !(compacted && downsampled)}' "$WORK/inspect.tsv" || {
+    echo 'Expected both compacted raw data and 5m downsampled data' >&2
+    exit 1
+  }
+fi

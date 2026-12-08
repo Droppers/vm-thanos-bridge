@@ -290,6 +290,7 @@ make test         # unit tests
 make build        # bin/vm-thanos-bridge and bin/loadgen (synthetic data generator)
 make image        # container image for the host architecture
 make push REGISTRY=ghcr.io/<you> TAG=<tag>   # multi-arch image
+make smoke        # Docker + Thanos on PATH: query live samples and shipped blocks
 make e2e          # Docker: synthetic data → bridge blocks → Thanos compactor → bucket verify
 make shardcheck   # compare the sharding hash with Thanos' implementation
 make proto        # regenerate pkg/thanospb from a pinned Thanos version
@@ -298,6 +299,10 @@ make proto        # regenerate pkg/thanospb from a pinned Thanos version
 `make e2e` ships three days of 20k series as 2h blocks, runs a one-shot Thanos v0.42.4 compactor
 that halts on any error (compaction to 8h and 48h blocks, 5m downsampling), verifies the bucket, and
 checks that every sample arrived.
+
+[GitHub Actions](https://github.com/Droppers/vm-thanos-bridge/actions/workflows/ci.yml) runs
+Go vet, race-enabled tests, and `make smoke` on pull requests and pushes to `main`.
+To run the longer lifecycle test on GitHub, dispatch the CI workflow with `compaction` enabled.
 
 ## License
 
