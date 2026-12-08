@@ -16,6 +16,35 @@ type Chunk struct {
 
 // Encode splits the (time-sorted, deduplicated) samples into XOR chunks of at
 // most maxPerChunk samples and appends them to dst.
+// EncodeWindows is Encode applied separately to the samples of each
+// epoch-aligned window of windowMs (0 = no windows). Chunks never cross a window
+// boundary and are cut exactly like a TSDB block covering that window encodes
+// them, so for the same samples the bytes are identical to the block's chunks
+// (Thanos then drops them as duplicates instead of deduplicating two streams).
+func EncodeWindows(dst []Chunk, ts []int64, vs []float64, maxPerChunk int, windowMs int64) []Chunk {
+	if windowMs <= 0 {
+		return Encode(dst, ts, vs, maxPerChunk)
+	}
+	for len(ts) > 0 {
+		end := floorTo(ts[0], windowMs) + windowMs
+		n := 1
+		for n < len(ts) && ts[n] < end {
+			n++
+		}
+		dst = Encode(dst, ts[:n], vs[:n], maxPerChunk)
+		ts, vs = ts[n:], vs[n:]
+	}
+	return dst
+}
+
+func floorTo(t, step int64) int64 {
+	q := t / step
+	if t%step != 0 && t < 0 {
+		q--
+	}
+	return q * step
+}
+
 func Encode(dst []Chunk, ts []int64, vs []float64, maxPerChunk int) []Chunk {
 	if maxPerChunk <= 0 {
 		maxPerChunk = MaxSamplesPerChunk

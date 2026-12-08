@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
@@ -51,6 +52,15 @@ type Options struct {
 	// MaxConcurrentSeries bounds concurrent Series() exports from VictoriaMetrics
 	// (protects vmsingle's memory from concurrent broad queries). 0 = 4.
 	MaxConcurrentSeries int
+	// ChunkWindow (ms) is the block duration of the shipper: chunks are cut per
+	// epoch-aligned window exactly like the uploaded blocks, so data served from
+	// both the bridge and the bucket (hand-off) is byte-identical and Thanos drops
+	// the duplicates. 0 = no windows.
+	ChunkWindow int64
+	// InBucket reports whether the window starting at the given time (ms) is in
+	// the bucket. For such windows the export is extended to the whole window so
+	// that the chunks match the block's. May be nil.
+	InBucket func(windowStart int64) bool
 	// CoalesceWait is how long the first shard of a vertically sharded query
 	// waits for its sibling shards before exporting (the export starts as soon
 	// as all shards arrived). 0 = 100ms.
@@ -289,6 +299,7 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 
 	dir := filepath.Join(s.opts.TmpDir, fmt.Sprintf("series-%d-%d", time.Now().UnixNano(), reqSeq.Add(1)))
 	sorter := extsort.New(dir, s.opts.SortBufferBytes, false)
+	sorter.ChunkWindow = s.opts.ChunkWindow
 	defer sorter.Close()
 
 	// Vertical sharding: hash the labels as sent (external labels added,
@@ -348,7 +359,8 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 		}
 		aggr := make([]*thanospb.AggrChunk, len(rec.Chunks))
 		for i, c := range rec.Chunks {
-			aggr[i] = &thanospb.AggrChunk{MinTime: c.MinTime, MaxTime: c.MaxTime, Raw: &thanospb.Chunk{Type: thanospb.Chunk_XOR, Data: c.Data}}
+			aggr[i] = &thanospb.AggrChunk{MinTime: c.MinTime, MaxTime: c.MaxTime,
+				Raw: &thanospb.Chunk{Type: thanospb.Chunk_XOR, Data: c.Data, Hash: xxhash.Sum64(c.Data)}}
 		}
 		batch = append(batch, &thanospb.Series{Labels: toLabelPB(rec.Labels), Chunks: aggr})
 		sent++
@@ -525,12 +537,42 @@ func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector str
 	if mint > maxt {
 		return
 	}
+	if !r.GetSkipChunks() {
+		mint, maxt = s.alignToBucketWindows(mint, maxt)
+	}
 	if err := s.fill(g.ctx, r, selector, matchers, mint, maxt, sinks); err != nil {
 		if g.ctx.Err() != nil {
 			err = gone
 		}
 		g.err = err
 	}
+}
+
+// alignToBucketWindows extends [mint, maxt] to whole windows where the window at
+// either end is already in the bucket, so the chunks the bridge cuts for it are
+// identical to the block's (a partial window would yield different chunks).
+func (s *Store) alignToBucketWindows(mint, maxt int64) (int64, int64) {
+	w := s.opts.ChunkWindow
+	if w <= 0 || s.opts.InBucket == nil {
+		return mint, maxt
+	}
+	if ws := floorTo(mint, w); ws < mint && s.opts.InBucket(ws) {
+		mint = ws
+	}
+	if now := time.Now().UnixMilli(); maxt < now {
+		if ws := floorTo(maxt, w); ws+w-1 > maxt && s.opts.InBucket(ws) {
+			maxt = ws + w - 1
+		}
+	}
+	return mint, maxt
+}
+
+func floorTo(t, step int64) int64 {
+	q := t / step
+	if t%step != 0 && t < 0 {
+		q--
+	}
+	return q * step
 }
 
 // fill runs one VictoriaMetrics export and routes each series to the sinks
@@ -567,7 +609,7 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 		out := withExternal(vs.Labels, s.opts.ExternalLabels, without)
 		route(out, extsort.Record{
 			Labels: out,
-			Chunks: xorchunk.Encode(nil, vs.Timestamps, vs.Values, xorchunk.MaxSamplesPerChunk),
+			Chunks: xorchunk.EncodeWindows(nil, vs.Timestamps, vs.Values, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow),
 		}, len(vs.Timestamps))
 		return nil
 	})

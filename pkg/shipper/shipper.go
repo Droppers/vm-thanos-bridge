@@ -922,6 +922,15 @@ func (s *Shipper) shards(ctx context.Context) int {
 	return int(max(1, (n+per-1)/per))
 }
 
+// InBucket reports whether the window starting at windowStart (ms) is in the
+// bucket (uploaded by this replica, or covered by existing blocks).
+func (s *Shipper) InBucket(windowStart int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ws, ok := s.st.Windows[key(windowStart)]
+	return ok && (ws.Status == statusUploaded || ws.Status == statusCovered)
+}
+
 // WindowStatus returns the recorded status of a window (for tests/debugging).
 func (s *Shipper) WindowStatus(mint int64) (status, ulid string) {
 	s.mu.Lock()

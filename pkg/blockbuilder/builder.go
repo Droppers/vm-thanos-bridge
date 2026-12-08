@@ -96,6 +96,7 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 	// Phase 1: ingest (encode + buffer/spill sorted runs).
 	t0 := time.Now()
 	sorter := extsort.New(runDir, opts.RunBufferBytes, true)
+	sorter.ChunkWindow = maxt - mint // chunks are cut exactly like the StoreAPI cuts them for this window
 	err := export(ctx, func(s *vm.Series) error {
 		ts, vs := clip(s.Timestamps, s.Values, mint, maxt)
 		if len(ts) == 0 {

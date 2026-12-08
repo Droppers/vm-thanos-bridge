@@ -247,6 +247,8 @@ func cmdRun(args []string) error {
 			return err
 		}
 		storeOpts.OldestUnshipped = sh.OldestUnshipped
+		storeOpts.ChunkWindow = blockDuration.Milliseconds()
+		storeOpts.InBucket = sh.InBucket
 	}
 	st := store.New(vmc, storeOpts, log.With(logger, "component", "store"), reg)
 

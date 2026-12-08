@@ -53,6 +53,10 @@ type Sorter struct {
 	spills int // runs ever spilled (stats)
 	seq    uint64
 
+	// ChunkWindow (ms): merged series are re-encoded per epoch-aligned window of
+	// this size (see xorchunk.EncodeWindows). 0 = no windows.
+	ChunkWindow int64
+
 	// Stats
 	Records   int
 	Fragments int // records merged into an earlier record with the same labels
@@ -430,7 +434,7 @@ func (s *Sorter) Iterate(fn func(Record) error) error {
 			continue
 		}
 		if fragmented {
-			if cur.Chunks, err = MergeChunks(cur.Chunks); err != nil {
+			if cur.Chunks, err = MergeChunksWindow(cur.Chunks, s.ChunkWindow); err != nil {
 				return err
 			}
 			fragmented = false
@@ -448,6 +452,11 @@ func (s *Sorter) Iterate(fn func(Record) error) error {
 // MergeChunks decodes, sorts, de-duplicates and re-encodes the samples of a
 // series that arrived in several fragments.
 func MergeChunks(chks []xorchunk.Chunk) ([]xorchunk.Chunk, error) {
+	return MergeChunksWindow(chks, 0)
+}
+
+// MergeChunksWindow is MergeChunks with chunks cut per window of windowMs.
+func MergeChunksWindow(chks []xorchunk.Chunk, windowMs int64) ([]xorchunk.Chunk, error) {
 	var ts []int64
 	var vs []float64
 	for _, c := range chks {
@@ -482,7 +491,7 @@ func MergeChunks(chks []xorchunk.Chunk) ([]xorchunk.Chunk, error) {
 		ts = append(ts, x.t)
 		vs = append(vs, x.v)
 	}
-	return xorchunk.Encode(nil, ts, vs, xorchunk.MaxSamplesPerChunk), nil
+	return xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, windowMs), nil
 }
 
 // ---------------------------------------------------------------------------

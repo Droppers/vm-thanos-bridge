@@ -130,7 +130,7 @@ A container image can be built with `make image` (see [Development](#development
 | `--objstore.config-file` | | Thanos objstore configuration; shipping is disabled when empty |
 | `--objstore.config` | | Same, inline YAML |
 | `--store.retention` | `48h` | Oldest data the StoreAPI serves (VictoriaMetrics' retention) |
-| `--store.window` | `6h` | Serve at least this far back, plus everything not yet in the bucket; `0` serves the full retention |
+| `--store.window` | `6h` | Serve at least this far back, plus everything not yet in the bucket; `0` serves the full retention. A small value (e.g. `1m`) serves only what is not reliably in the bucket yet: least overlap, fewest exports |
 | `--store.max-samples` | `50000000` | Maximum samples per Series() call (`0` = unlimited) |
 | `--store.max-concurrent-series` | `4` | Concurrent Series() exports from VictoriaMetrics |
 | `--store.coalesce-wait` | `100ms` | How long the shards of a sharded query wait for each other to share one export |
@@ -210,6 +210,11 @@ increase of `vmbridge_shipper_windows_total{result="abandoned"}`.
 * **Hand-off.** The StoreAPI keeps serving a window for `--shipper.handoff-grace` after its upload (or
   after the creation of the block that covers it), so Store Gateway can sync the block before the
   bridge stops advertising it.
+* **Identical chunks during the hand-off.** Chunks are cut per epoch-aligned block window exactly like
+  the uploaded blocks (and the export is extended to the whole window for windows already in the
+  bucket), with xxhash64 chunk hashes like Store Gateway's. Where the bridge and Store Gateway serve the
+  same window, Thanos drops the duplicate chunks instead of deduplicating two overlapping streams, so
+  results don't depend on the query's start or on Query Frontend's splitting and caching.
 
 These properties are covered by failure-injection tests in `pkg/shipper`.
 
