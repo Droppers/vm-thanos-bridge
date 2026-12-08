@@ -27,6 +27,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/valyala/fastjson"
+
+	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
 )
 
 // AllSeriesSelector selects every series. VictoriaMetrics requires at least one
@@ -355,7 +357,8 @@ func decodeValue(v *fastjson.Value) (float64, error) {
 	}
 }
 
-// sortDedup sorts samples by time and keeps the last value for duplicate timestamps.
+// sortDedup sorts samples by time; duplicate timestamps are resolved
+// independently of their order (xorchunk.Resolve).
 func sortDedup(s *Series) {
 	idx := make([]int, len(s.Timestamps))
 	for i := range idx {
@@ -374,7 +377,7 @@ func sortDedup(s *Series) {
 	vs := make([]float64, 0, len(idx))
 	for _, i := range idx {
 		if n := len(ts); n > 0 && ts[n-1] == s.Timestamps[i] {
-			vs[n-1] = s.Values[i]
+			vs[n-1] = xorchunk.Resolve(vs[n-1], s.Values[i])
 			continue
 		}
 		ts = append(ts, s.Timestamps[i])

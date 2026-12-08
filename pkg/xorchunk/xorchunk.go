@@ -2,6 +2,9 @@
 package xorchunk
 
 import (
+	"math"
+
+	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 )
 
@@ -16,6 +19,40 @@ type Chunk struct {
 
 // Encode splits the (time-sorted, deduplicated) samples into XOR chunks of at
 // most maxPerChunk samples and appends them to dst.
+// Resolve picks the value kept when a series has two samples with the same
+// timestamp. VictoriaMetrics keeps such duplicates (e.g. a staleness marker it
+// wrote for a series with explicit timestamps, at the timestamp of its last
+// value) and returns them in an order that changes with background merges, so
+// the choice must not depend on the order: otherwise a block and a later export
+// of the same window disagree. A real value beats a staleness marker (Prometheus
+// would not have written that marker), then the larger value wins (like
+// VictoriaMetrics' deduplication), NaNs last; ties are broken by the bits.
+func Resolve(a, b float64) float64 {
+	ua, ub := math.Float64bits(a), math.Float64bits(b)
+	if sa, sb := ua == value.StaleNaN, ub == value.StaleNaN; sa != sb {
+		if sa {
+			return b
+		}
+		return a
+	}
+	if na, nb := math.IsNaN(a), math.IsNaN(b); na != nb {
+		if na {
+			return b
+		}
+		return a
+	}
+	switch {
+	case a > b:
+		return a
+	case b > a:
+		return b
+	case ua >= ub: // equal (e.g. -0 and +0) or both NaN
+		return a
+	default:
+		return b
+	}
+}
+
 // EncodeWindows is Encode applied separately to the samples of each
 // epoch-aligned window of windowMs (0 = no windows). Chunks never cross a window
 // boundary and are cut exactly like a TSDB block covering that window encodes

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -33,6 +34,7 @@ type fakeVM struct {
 	exports  []map[string]string // form values of export calls
 	series   []string            // export lines
 	labelVal string              // body for label values
+	names    []string            // label names (truncated to the limit like VictoriaMetrics)
 	delay    time.Duration       // per export line
 }
 
@@ -65,6 +67,12 @@ func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
 			_, _ = io.WriteString(w, f.labelVal)
 		case "/api/v1/series":
 			_, _ = io.WriteString(w, `{"status":"success","data":[]}`)
+		case "/api/v1/labels":
+			names := f.names
+			if l, _ := strconv.Atoi(r.Form.Get("limit")); l > 0 && len(names) > l {
+				names = names[:l]
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": names})
 		default:
 			http.NotFound(w, r)
 		}
@@ -246,6 +254,18 @@ func TestLabelValues(t *testing.T) {
 		Matchers: []*thanospb.LabelMatcher{eq("job", "none")}})
 	if err != nil || len(lv.GetValues()) != 0 {
 		t.Fatalf("empty label values: %v %v", lv, err)
+	}
+}
+
+func TestLabelNamesLimitIncludesExternalLabels(t *testing.T) {
+	f := &fakeVM{names: []string{"__name__", "job", "zone"}}
+	sc, _ := setup(t, f, 0)
+	now := time.Now().UnixMilli()
+	for limit, want := range map[int64]string{0: "__name__,job,prometheus_replica,zone", 2: "__name__,job", 3: "__name__,job,prometheus_replica"} {
+		ln, err := sc.LabelNames(context.Background(), &thanospb.LabelNamesRequest{Start: now - 1000, End: now, Limit: limit})
+		if err != nil || strings.Join(ln.GetNames(), ",") != want {
+			t.Errorf("limit %d: got %v (%v), want %s", limit, ln.GetNames(), err, want)
+		}
 	}
 }
 

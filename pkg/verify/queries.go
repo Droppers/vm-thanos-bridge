@@ -1,0 +1,398 @@
+package verify
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+)
+
+// Query is a PromQL query with its relative tolerance against the reference.
+type Query struct {
+	Expr string  `json:"query"`
+	Tol  float64 `json:"tolerance"`
+}
+
+var tolRe = regexp.MustCompile(`tol=([0-9.eE+-]+)`)
+
+// ParseQueries reads one query per line; a comment containing "tol=x" sets
+// the tolerance of the next query (tools/parity.py format).
+func ParseQueries(r io.Reader, defaultTol float64) ([]Query, error) {
+	var out []Query
+	tol := -1.0
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "#"):
+			if m := tolRe.FindStringSubmatch(line); m != nil {
+				v, err := strconv.ParseFloat(m[1], 64)
+				if err != nil {
+					return nil, fmt.Errorf("bad tolerance %q", m[1])
+				}
+				tol = v
+			}
+		default:
+			q := Query{Expr: line, Tol: defaultTol}
+			if tol >= 0 {
+				q.Tol = tol
+			}
+			out = append(out, q)
+			tol = -1
+		}
+	}
+	return out, sc.Err()
+}
+
+// QueryOptions configures the query checks.
+type QueryOptions struct {
+	QueryURL     string // Thanos Query of the stack under test
+	FrontendURL  string // its Query Frontend ("" = skip that check)
+	ReferenceURL string // Thanos Query of the reference stack ("" = skip that check)
+	Queries      []Query
+	Range        time.Duration // default 6h
+	Step         time.Duration // default 60s
+	Offset       time.Duration // end = now - Offset (default 2m)
+	DropLabels   []string      // ignored when matching series with the reference
+	AbsTol       float64       // default 1e-9
+	Timeout      time.Duration // per query (default 2m)
+}
+
+// QueryResult is the outcome of one query in the last round.
+type QueryResult struct {
+	Query     string       `json:"query"`
+	Frontend  *PointResult `json:"frontend,omitempty"`
+	Reference *PointResult `json:"reference,omitempty"`
+}
+
+// PointResult compares the points of two range query results.
+type PointResult struct {
+	Error       string  `json:"error,omitempty"`
+	Series      int     `json:"series"`
+	OnlyHere    int     `json:"series_only_vmx"`
+	OnlyThere   int     `json:"series_only_other"`
+	Points      int     `json:"points"`
+	BadPoints   int     `json:"bad_points"`
+	MaxRelDiff  float64 `json:"max_rel_diff"`
+	FirstBadKey string  `json:"first_bad,omitempty"`
+}
+
+// QueryChecker runs the query checks.
+type QueryChecker struct {
+	opts   QueryOptions
+	hc     *http.Client
+	logger log.Logger
+
+	checks   *prometheus.CounterVec
+	points   *prometheus.CounterVec
+	bad      *prometheus.CounterVec
+	lastBad  *prometheus.GaugeVec
+	lastRel  *prometheus.GaugeVec
+	lastTime prometheus.Gauge
+	duration *prometheus.HistogramVec
+
+	mu   sync.Mutex
+	last []QueryResult
+}
+
+// NewQueryChecker creates a QueryChecker.
+func NewQueryChecker(opts QueryOptions, logger log.Logger, reg prometheus.Registerer) *QueryChecker {
+	if opts.Range <= 0 {
+		opts.Range = 6 * time.Hour
+	}
+	if opts.Step <= 0 {
+		opts.Step = time.Minute
+	}
+	if opts.Offset <= 0 {
+		opts.Offset = 2 * time.Minute
+	}
+	if opts.AbsTol <= 0 {
+		opts.AbsTol = 1e-9
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 2 * time.Minute
+	}
+	f := promauto.With(reg)
+	return &QueryChecker{
+		opts: opts, hc: &http.Client{Timeout: opts.Timeout}, logger: logger,
+		checks: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_checks_total",
+			Help: "Query comparisons by check (frontend: Query vs Query Frontend, exact; reference: vs the reference stack, with tolerance) and result."},
+			[]string{"check", "result"}),
+		points: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_points_total", Help: "Points compared."}, []string{"check"}),
+		bad: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_bad_points_total",
+			Help: "Points that differ (beyond the tolerance) or exist on one side only."}, []string{"check"}),
+		lastBad: f.NewGaugeVec(prometheus.GaugeOpts{Name: "vmverify_query_last_bad_points",
+			Help: "Bad points per query in the last round."}, []string{"check", "query"}),
+		lastRel: f.NewGaugeVec(prometheus.GaugeOpts{Name: "vmverify_query_last_max_rel_diff",
+			Help: "Largest relative difference per query in the last round."}, []string{"check", "query"}),
+		lastTime: f.NewGauge(prometheus.GaugeOpts{Name: "vmverify_query_last_round_timestamp_seconds", Help: "End of the last round."}),
+		duration: f.NewHistogramVec(prometheus.HistogramOpts{Name: "vmverify_query_duration_seconds", Help: "Range query duration by endpoint.",
+			Buckets: prometheus.ExponentialBuckets(0.01, 2.5, 12)}, []string{"endpoint"}),
+	}
+}
+
+// Last returns the results of the last round.
+func (c *QueryChecker) Last() []QueryResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.last)
+}
+
+// Run runs a round every interval until ctx is done.
+func (c *QueryChecker) Run(ctx context.Context, every time.Duration) {
+	for ctx.Err() == nil {
+		c.Round(ctx, time.Now())
+		sleep(ctx, every)
+	}
+}
+
+// matrix maps series keys to timestamp -> value (as returned, a string).
+type matrix map[string]map[int64]string
+
+// Round evaluates every query once, with the range ending at now - Offset.
+func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
+	step := c.opts.Step.Milliseconds()
+	end := now.Add(-c.opts.Offset).UnixMilli() / step * step
+	start := end - c.opts.Range.Milliseconds()
+	var out []QueryResult
+	for _, q := range c.opts.Queries {
+		qr := QueryResult{Query: q.Expr}
+		vmx, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil)
+		if c.opts.FrontendURL != "" {
+			qr.Frontend = c.check(ctx, "frontend", q, vmx, err, start, end, c.opts.FrontendURL, nil, -1)
+		}
+		if c.opts.ReferenceURL != "" {
+			qr.Reference = c.check(ctx, "reference", q, vmx, err, start, end, c.opts.ReferenceURL, c.opts.DropLabels, q.Tol)
+		}
+		out = append(out, qr)
+	}
+	c.lastTime.Set(float64(end) / 1000)
+	c.mu.Lock()
+	c.last = out
+	c.mu.Unlock()
+	return out
+}
+
+// check compares vmx's result with the other endpoint's (tol < 0: exact).
+func (c *QueryChecker) check(ctx context.Context, check string, q Query, vmx matrix, vmxErr error, start, end int64,
+	other string, drop []string, tol float64) *PointResult {
+	if vmxErr != nil {
+		c.checks.WithLabelValues(check, "error").Inc()
+		level.Warn(c.logger).Log("msg", "query failed", "check", check, "endpoint", "query", "query", q.Expr, "err", vmxErr)
+		return &PointResult{Error: "vmx: " + vmxErr.Error()}
+	}
+	m, err := c.rangeQuery(ctx, check, other, q.Expr, start, end, drop)
+	if err != nil {
+		c.checks.WithLabelValues(check, "error").Inc()
+		level.Warn(c.logger).Log("msg", "query failed", "check", check, "query", q.Expr, "err", err)
+		return &PointResult{Error: err.Error()}
+	}
+	if len(drop) > 0 {
+		vmx = dropLabels(vmx, drop)
+	}
+	r := comparePoints(vmx, m, tol, c.opts.AbsTol)
+	c.points.WithLabelValues(check).Add(float64(r.Points))
+	c.bad.WithLabelValues(check).Add(float64(r.BadPoints))
+	c.lastBad.WithLabelValues(check, q.Expr).Set(float64(r.BadPoints))
+	c.lastRel.WithLabelValues(check, q.Expr).Set(r.MaxRelDiff)
+	if r.BadPoints > 0 {
+		c.checks.WithLabelValues(check, "mismatch").Inc()
+		level.Warn(c.logger).Log("msg", "query mismatch", "check", check, "query", q.Expr, "tolerance", tol, "bad_points", r.BadPoints,
+			"points", r.Points, "series_only_vmx", r.OnlyHere, "series_only_other", r.OnlyThere, "max_rel_diff", r.MaxRelDiff, "first", r.FirstBadKey)
+	} else {
+		c.checks.WithLabelValues(check, "ok").Inc()
+	}
+	return r
+}
+
+// dropLabels re-keys a matrix without the given labels (keys are label strings
+// produced by seriesKey).
+func dropLabels(m matrix, drop []string) matrix {
+	out := matrix{}
+	for k, pts := range m {
+		var lbls map[string]string
+		_ = json.Unmarshal([]byte(k), &lbls)
+		for _, d := range drop {
+			delete(lbls, d)
+		}
+		nk := seriesKey(lbls)
+		if out[nk] == nil {
+			out[nk] = map[int64]string{}
+		}
+		for t, v := range pts {
+			out[nk][t] = v
+		}
+	}
+	return out
+}
+
+func seriesKey(lbls map[string]string) string {
+	b, _ := json.Marshal(lbls) // map keys are sorted
+	return string(b)
+}
+
+func (c *QueryChecker) rangeQuery(ctx context.Context, endpoint, base, expr string, start, end int64, drop []string) (matrix, error) {
+	form := url.Values{"query": {expr}, "start": {fmtSec(start)}, "end": {fmtSec(end)}, "step": {fmtSec(c.opts.Step.Milliseconds())}}
+	t0 := time.Now()
+	defer func() { c.duration.WithLabelValues(endpoint).Observe(time.Since(t0).Seconds()) }()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(base, "/")+"/api/v1/query_range", strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Status   string   `json:"status"`
+		Error    string   `json:"error"`
+		Warnings []string `json:"warnings"`
+		Data     struct {
+			ResultType string `json:"resultType"`
+			Result     []struct {
+				Metric map[string]string    `json:"metric"`
+				Values [][2]json.RawMessage `json:"values"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fmt.Errorf("%s: %s: %.200s", resp.Status, err, body)
+	}
+	if r.Status != "success" {
+		return nil, fmt.Errorf("%s: %s", resp.Status, r.Error)
+	}
+	if len(r.Warnings) > 0 {
+		return nil, fmt.Errorf("partial result: %s", strings.Join(r.Warnings, "; "))
+	}
+	m := matrix{}
+	for _, s := range r.Data.Result {
+		for _, d := range drop {
+			delete(s.Metric, d)
+		}
+		k := seriesKey(s.Metric)
+		if m[k] == nil {
+			m[k] = map[int64]string{}
+		}
+		for _, p := range s.Values {
+			t, err := strconv.ParseFloat(string(p[0]), 64)
+			if err != nil {
+				return nil, err
+			}
+			var v string
+			if err := json.Unmarshal(p[1], &v); err != nil {
+				return nil, err
+			}
+			m[k][int64(math.Round(t*1000))] = v
+		}
+	}
+	return m, nil
+}
+
+func fmtSec(ms int64) string { return strconv.FormatFloat(float64(ms)/1000, 'f', -1, 64) }
+
+func parseVal(s string) float64 {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return math.NaN()
+	}
+	return v
+}
+
+// comparePoints compares two matrices. tol < 0 means exact (string equality).
+func comparePoints(a, b matrix, tol, abs float64) *PointResult {
+	r := &PointResult{}
+	note := func(format string, args ...any) {
+		if r.FirstBadKey == "" {
+			r.FirstBadKey = fmt.Sprintf(format, args...)
+		}
+	}
+	keys := make([]string, 0, len(a))
+	for k := range a {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		pa := a[k]
+		pb, ok := b[k]
+		if !ok {
+			r.OnlyHere++
+			r.BadPoints += len(pa)
+			note("series %s only in vmx", k)
+			continue
+		}
+		r.Series++
+		for t, va := range pa {
+			vb, ok := pb[t]
+			r.Points++
+			if !ok {
+				r.BadPoints++
+				note("%s t=%d only in vmx", k, t)
+				continue
+			}
+			if tol < 0 {
+				if va != vb {
+					r.BadPoints++
+					note("%s t=%d %s vs %s", k, t, va, vb)
+				}
+				continue
+			}
+			x, y := parseVal(va), parseVal(vb)
+			if !(math.IsNaN(x) || math.IsNaN(y)) && max(math.Abs(x), math.Abs(y)) > 0 {
+				r.MaxRelDiff = max(r.MaxRelDiff, math.Abs(x-y)/max(math.Abs(x), math.Abs(y)))
+			}
+			if !closeEnough(x, y, tol, abs) {
+				r.BadPoints++
+				note("%s t=%d %s vs %s", k, t, va, vb)
+			}
+		}
+		for t := range pb {
+			if _, ok := pa[t]; !ok {
+				r.Points++
+				r.BadPoints++
+				note("%s t=%d only in the other", k, t)
+			}
+		}
+	}
+	for k, pb := range b {
+		if _, ok := a[k]; !ok {
+			r.OnlyThere++
+			r.BadPoints += len(pb)
+			note("series %s only in the other", k)
+		}
+	}
+	return r
+}
+
+func closeEnough(a, b, rel, abs float64) bool {
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return true
+	}
+	if math.IsInf(a, 0) || math.IsInf(b, 0) {
+		return a == b
+	}
+	d := math.Abs(a - b)
+	return d <= abs || d <= rel*max(math.Abs(a), math.Abs(b))
+}

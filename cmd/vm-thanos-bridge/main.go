@@ -100,7 +100,7 @@ func loadBucket(logger log.Logger, file, inline string) (objstore.Bucket, error)
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vm-thanos-bridge <run|promconfig-sync|build-block> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: vm-thanos-bridge <run|promconfig-sync|build-block|verify> [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -111,6 +111,8 @@ func main() {
 		err = cmdPromConfigSync(os.Args[2:])
 	case "build-block":
 		err = cmdBuildBlock(os.Args[2:])
+	case "verify":
+		err = cmdVerify(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

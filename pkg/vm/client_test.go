@@ -42,6 +42,8 @@ func TestSelector(t *testing.T) {
 func TestExportDecoding(t *testing.T) {
 	body := `{"metric":{"__name__":"demo","job":"j","instance":"i"},"values":[1.5,"Infinity",null,"-Infinity",2],"timestamps":[1000,2000,3000,4000,5000]}
 {"metric":{"__name__":"unsorted","z":"1","a":""},"values":[3,1,2,9],"timestamps":[3000,1000,2000,2000]}
+{"metric":{"__name__":"dup1"},"values":[null,3.5,1],"timestamps":[1000,1000,2000]}
+{"metric":{"__name__":"dup2"},"values":[3.5,null,1],"timestamps":[1000,1000,2000]}
 `
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/export" {
@@ -67,8 +69,14 @@ func TestExportDecoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 {
+	if len(got) != 4 {
 		t.Fatalf("got %d series", len(got))
+	}
+	// A value and a staleness marker at the same timestamp: the value wins in either order.
+	for _, s := range got[2:] {
+		if len(s.Values) != 2 || s.Values[0] != 3.5 {
+			t.Errorf("%s: duplicate timestamp resolved to %v", s.Labels, s.Values)
+		}
 	}
 	if got[0].Labels.String() != `{__name__="demo", instance="i", job="j"}` {
 		t.Errorf("labels not sorted: %s", got[0].Labels)
@@ -77,7 +85,7 @@ func TestExportDecoding(t *testing.T) {
 	if v[0] != 1.5 || !math.IsInf(v[1], 1) || !value.IsStaleNaN(v[2]) || !math.IsInf(v[3], -1) || v[4] != 2 {
 		t.Errorf("bad values %v", v)
 	}
-	// Empty label dropped, samples sorted and deduplicated (last wins).
+	// Empty label dropped, samples sorted and deduplicated (larger value wins).
 	if got[1].Labels.String() != `{__name__="unsorted", z="1"}` {
 		t.Errorf("labels: %s", got[1].Labels)
 	}

@@ -160,6 +160,18 @@ A container image can be built with `make image` (see [Development](#development
 * `vm-thanos-bridge build-block --vm.url=... --mint=... --maxt=... --label=... [--objstore.config-file=...]`
   builds (and optionally uploads) a block for one window and prints its statistics as JSON.
   Useful for backfills and capacity tests.
+* `vm-thanos-bridge verify` runs continuous correctness checks and exposes the results as metrics
+  (`vmverify_*`) and JSON (`/mismatches`, `/queries`):
+  * **Differential fuzzer** (`--vm.url`, `--store.address`, `--label`): random StoreAPI requests
+    (Series, LabelNames, LabelValues with random matchers, odd time ranges, sharding, limits,
+    `WithoutReplicaLabels`, `SkipChunks`) are answered by Thanos Store Gateway from the blocks one
+    replica uploaded, and by the bridge code in-process from that replica's VictoriaMetrics. The
+    answers must match sample for sample, and chunks byte for byte. Known differences (VictoriaMetrics'
+    day-granular series index, values rounded differently after merges) are counted separately.
+  * **Query checks** (`--query.url`, `--query.frontend-url`, `--query.reference-url`,
+    `--query.file`): range queries through Thanos Query must equal Query Frontend's exactly, and stay
+    within a per-query tolerance (`# tol=0.05` in the query file) of a reference stack such as
+    Prometheus with the Thanos sidecar.
 
 ## Monitoring
 
@@ -278,7 +290,12 @@ compaction and downsampling with a strict compactor (`make e2e`).
   scrapes classic histograms, and native histograms received via remote write are converted to
   VictoriaMetrics' `vmrange` buckets, which PromQL cannot use. Only classic histograms are supported.
 * **Value precision.** VictoriaMetrics stores values with about 12–15 significant digits (relative
-  error up to ~1e-12).
+  error up to ~1e-12). Values are also not bit-stable over time: they are stored as a decimal
+  mantissa with an exponent shared per storage block, so a background merge can change a value by
+  an ULP. A block keeps the values as exported at build time.
+* **Duplicate timestamps.** VictoriaMetrics keeps several samples with the same timestamp (for
+  example a staleness marker for a series with explicit timestamps). The bridge keeps one,
+  independent of their order: a value beats a staleness marker, then the larger value wins.
 * **Late samples.** Samples arriving after their window has been shipped remain in VictoriaMetrics
   only.
 * **Sidecar APIs.** The metadata, exemplars, targets and rules APIs are not implemented.

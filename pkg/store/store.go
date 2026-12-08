@@ -354,11 +354,20 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	sent := 0
 	errLimit := fmt.Errorf("limit reached")
 	err = sorter.Iterate(func(rec extsort.Record) error {
+		chks := rec.Chunks
+		if !r.GetSkipChunks() {
+			// Like Store Gateway: only chunks overlapping the requested range, and no
+			// series without any (the export may cover whole windows, see
+			// alignToBucketWindows). Also makes Limit count the same series.
+			if chks = overlapping(chks, r.GetMinTime(), r.GetMaxTime()); len(chks) == 0 {
+				return nil
+			}
+		}
 		if limit > 0 && sent >= limit {
 			return errLimit
 		}
-		aggr := make([]*thanospb.AggrChunk, len(rec.Chunks))
-		for i, c := range rec.Chunks {
+		aggr := make([]*thanospb.AggrChunk, len(chks))
+		for i, c := range chks {
 			aggr[i] = &thanospb.AggrChunk{MinTime: c.MinTime, MaxTime: c.MaxTime,
 				Raw: &thanospb.Chunk{Type: thanospb.Chunk_XOR, Data: c.Data, Hash: xxhash.Sum64(c.Data)}}
 		}
@@ -379,6 +388,20 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	s.spills.Add(float64(sorter.Runs()))
 	s.fragments.Add(float64(sorter.Fragments))
 	return nil
+}
+
+// overlapping returns the chunks that overlap [mint, maxt] (chunks are sorted
+// by time and don't overlap each other).
+func overlapping(chks []xorchunk.Chunk, mint, maxt int64) []xorchunk.Chunk {
+	i := 0
+	for i < len(chks) && chks[i].MaxTime < mint {
+		i++
+	}
+	j := len(chks)
+	for j > i && chks[j-1].MinTime > maxt {
+		j--
+	}
+	return chks[i:j]
 }
 
 // exportKey identifies Series() calls that can share one export: the shards of
@@ -654,6 +677,9 @@ func (s *Store) LabelNames(ctx context.Context, r *thanospb.LabelNamesRequest) (
 		})
 		sort.Strings(names)
 		names = slices.Compact(names)
+		if l := int(r.GetLimit()); l > 0 && len(names) > l {
+			names = names[:l] // the external labels came on top of VictoriaMetrics' limit
+		}
 	}
 	return &thanospb.LabelNamesResponse{Names: names}, nil
 }

@@ -1,7 +1,10 @@
 package extsort
 
 import (
+	"bytes"
 	"fmt"
+	"github.com/prometheus/prometheus/model/value"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"strings"
@@ -124,6 +127,27 @@ func TestDuplicateTimestampsAreDeterministic(t *testing.T) {
 			t.Fatalf("budget %d: got %v, want [3]", budget, got)
 		}
 		s.Close()
+	}
+}
+
+func TestMergeResolvesDuplicatesIndependentOfOrder(t *testing.T) {
+	stale := math.Float64frombits(value.StaleNaN)
+	a := xorchunk.Encode(nil, []int64{1000, 2000}, []float64{1, stale}, xorchunk.MaxSamplesPerChunk)
+	b := xorchunk.Encode(nil, []int64{2000, 3000}, []float64{7, 3}, xorchunk.MaxSamplesPerChunk)
+	x, err := MergeChunks(append(append([]xorchunk.Chunk(nil), a...), b...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := MergeChunks(append(append([]xorchunk.Chunk(nil), b...), a...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(x) != 1 || len(y) != 1 || !bytes.Equal(x[0].Data, y[0].Data) {
+		t.Fatal("merged chunks depend on the fragments' order")
+	}
+	_, vs, _ := xorchunk.Decode(x[0].Data, nil, nil)
+	if len(vs) != 3 || vs[1] != 7 {
+		t.Fatalf("got %v, want the value (7) instead of the staleness marker", vs)
 	}
 }
 

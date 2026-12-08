@@ -250,6 +250,27 @@ func TestHandoffChunksIdenticalToBlock(t *testing.T) {
 			if identical(windowW(unaligned, sel)) {
 				t.Fatal("without aligning to the window the chunks should differ (the test would not detect a regression)")
 			}
+			// Chunks outside the requested range are not returned, even though the
+			// export covers the whole window.
+			stream, err := aligned.Series(context.Background(), &thanospb.SeriesRequest{MinTime: W + w/2, MaxTime: W + w/2 + 60_000,
+				Matchers: []*thanospb.LabelMatcher{sel}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, c := range resp.GetSeries().GetChunks() {
+					if c.GetMaxTime() < W+w/2 || c.GetMinTime() > W+w/2+60_000 {
+						t.Fatalf("chunk %d-%d outside the requested range", c.GetMinTime(), c.GetMaxTime())
+					}
+				}
+			}
 		})
 	}
 }

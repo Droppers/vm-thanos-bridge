@@ -485,7 +485,7 @@ func MergeChunksWindow(chks []xorchunk.Chunk, windowMs int64) ([]xorchunk.Chunk,
 	ts, vs = ts[:0], vs[:0]
 	for _, x := range ss {
 		if n := len(ts); n > 0 && ts[n-1] == x.t {
-			vs[n-1] = x.v
+			vs[n-1] = xorchunk.Resolve(vs[n-1], x.v) // independent of the fragments' order
 			continue
 		}
 		ts = append(ts, x.t)
