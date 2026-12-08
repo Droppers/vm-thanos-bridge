@@ -1,0 +1,6 @@
+# Thanos object storage configuration (same format as for the Thanos sidecar). FILESYSTEM keeps this
+# example self-contained; use S3, GCS, Azure, ... in real setups:
+# https://thanos.io/tip/thanos/storage.md
+type: FILESYSTEM
+config:
+  directory: /bucket

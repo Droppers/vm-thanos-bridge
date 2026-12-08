@@ -1,0 +1,20 @@
+# Prometheus-format rule groups, evaluated by vmalert (MetricsQL) in each replica and served to Thanos
+# Query through the bridge's Rules API.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vm-rules
+data:
+  example.yaml: |
+    groups:
+      - name: example
+        rules:
+          - record: job:up:sum
+            expr: sum by (job) (up)
+          - alert: TargetDown
+            expr: up == 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "{{ $labels.job }} target {{ $labels.instance }} is down"

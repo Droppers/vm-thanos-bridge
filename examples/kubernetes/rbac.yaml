@@ -1,0 +1,32 @@
+# Kubernetes service discovery for VictoriaMetrics' scraper (same permissions as Prometheus needs).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vm
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vm-scraper
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/metrics, services, endpoints, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vm-scraper
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vm-scraper
+subjects:
+  - kind: ServiceAccount
+    name: vm
+    namespace: monitoring

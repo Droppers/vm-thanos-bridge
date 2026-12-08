@@ -1,0 +1,15 @@
+# Two VictoriaMetrics replicas with vm-thanos-bridge, for an existing Thanos installation.
+#   kubectl apply -k .   (after editing objstore-secret.yaml; see README.md)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: monitoring
+labels:
+  - pairs: {app.kubernetes.io/part-of: vm-thanos-bridge}
+resources:
+  - rbac.yaml
+  - scrape-config.yaml
+  - rules.yaml
+  - objstore-secret.yaml
+  - statefulset.yaml
+  - service.yaml
+  - pdb.yaml

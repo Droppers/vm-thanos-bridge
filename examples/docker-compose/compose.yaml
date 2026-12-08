@@ -1,0 +1,118 @@
+# Quickstart: VictoriaMetrics + vm-thanos-bridge + Thanos on one machine.
+#
+#   docker compose up -d          # then open http://localhost:10902 (Thanos Query)
+#
+# Blocks go to a local "bucket" volume (Thanos' FILESYSTEM object storage). The bridge ships
+# 10-minute windows here so the whole lifecycle is visible within ~15 minutes; production setups
+# use the default 2h windows and real object storage. See README.md in this directory.
+name: vm-thanos-bridge-quickstart
+
+x-thanos: &thanos
+  image: quay.io/thanos/thanos:${THANOS_VERSION:-v0.42.4}
+  user: "65532:65532"
+  restart: unless-stopped
+  volumes:
+    - ./bucket.yaml:/etc/thanos/bucket.yaml:ro
+    - bucket:/bucket
+  depends_on:
+    init:
+      condition: service_completed_successfully
+
+services:
+  # The bridge image runs as a non-root user: make the volumes writable for it (and for Thanos).
+  init:
+    image: busybox:1.37
+    command: ["sh", "-c", "chown -R 65532:65532 /bucket /bridge /store /compact"]
+    volumes: [bucket:/bucket, bridge:/bridge, store:/store, compact:/compact]
+
+  # Scrapes the stack itself (scrape.yaml) and keeps 3 days of data.
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:${VM_VERSION:-v1.157.0}
+    restart: unless-stopped
+    command:
+      - -retentionPeriod=3d
+      - -promscrape.config=/etc/vm/scrape.yaml
+    volumes:
+      - ./scrape.yaml:/etc/vm/scrape.yaml:ro
+      - vmdata:/victoria-metrics-data
+    ports: ["127.0.0.1:8428:8428"]
+
+  # Evaluates rules.yaml against VictoriaMetrics and writes recording rule results back to it.
+  vmalert:
+    image: victoriametrics/vmalert:${VM_VERSION:-v1.157.0}
+    restart: unless-stopped
+    command:
+      - -rule=/etc/vmalert/rules.yaml
+      - -datasource.url=http://victoriametrics:8428
+      - -remoteWrite.url=http://victoriametrics:8428
+      - -notifier.blackhole        # no Alertmanager in this example
+      - -evaluationInterval=30s
+    volumes: ["./rules.yaml:/etc/vmalert/rules.yaml:ro"]
+    depends_on: [victoriametrics]
+
+  bridge:
+    image: ${BRIDGE_IMAGE:-ghcr.io/droppers/vm-thanos-bridge:latest}
+    restart: unless-stopped
+    command:
+      - run
+      - --vm.url=http://victoriametrics:8428
+      - --label=prometheus_replica=vm-0
+      - --objstore.config-file=/etc/thanos/bucket.yaml
+      - --shipper.dir=/bridge
+      - --store.retention=48h
+      - --rules.url=http://vmalert:8880
+      - --shipper.block-duration=10m   # default 2h
+      - --shipper.upload-delay=1m      # default 30m
+      - --shipper.interval=30s
+    volumes:
+      - ./bucket.yaml:/etc/thanos/bucket.yaml:ro
+      - bucket:/bucket
+      - bridge:/bridge
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      victoriametrics:
+        condition: service_started
+
+  store:
+    <<: *thanos
+    command:
+      - store
+      - --data-dir=/store
+      - --objstore.config-file=/etc/thanos/bucket.yaml
+      - --sync-block-duration=1m
+    volumes:
+      - ./bucket.yaml:/etc/thanos/bucket.yaml:ro
+      - bucket:/bucket
+      - store:/store
+
+  compact:
+    <<: *thanos
+    command:
+      - compact
+      - --wait
+      - --wait-interval=5m
+      - --data-dir=/compact
+      - --objstore.config-file=/etc/thanos/bucket.yaml
+    volumes:
+      - ./bucket.yaml:/etc/thanos/bucket.yaml:ro
+      - bucket:/bucket
+      - compact:/compact
+
+  query:
+    <<: *thanos
+    command:
+      - query
+      - --endpoint=bridge:10901
+      - --endpoint=store:10901
+      - --query.replica-label=prometheus_replica
+    volumes: []
+    ports: ["127.0.0.1:10902:10902"]
+    depends_on: [bridge, store]
+
+volumes:
+  vmdata:
+  bucket:
+  bridge:
+  store:
+  compact:

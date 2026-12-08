@@ -1,0 +1,15 @@
+# Headless service: Thanos Query discovers every replica's StoreAPI through DNS SRV, like sidecars:
+#   --endpoint=dnssrv+_grpc._tcp.vm.monitoring.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: vm
+  ports:
+    - {name: grpc, port: 10901, targetPort: grpc}
+    - {name: http-bridge, port: 10902, targetPort: http-bridge}
+    - {name: http-vm, port: 8428, targetPort: http-vm}
+    - {name: http-vmalert, port: 8880, targetPort: http-vmalert}

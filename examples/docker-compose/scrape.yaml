@@ -1,0 +1,12 @@
+# Prometheus-compatible scrape configuration, read by VictoriaMetrics (-promscrape.config).
+global:
+  scrape_interval: 15s
+scrape_configs:
+  - job_name: victoriametrics
+    static_configs: [{targets: ["localhost:8428"]}]
+  - job_name: vmalert
+    static_configs: [{targets: ["vmalert:8880"]}]
+  - job_name: vm-thanos-bridge
+    static_configs: [{targets: ["bridge:10902"]}]
+  - job_name: thanos
+    static_configs: [{targets: ["query:10902", "store:10902", "compact:10902"]}]
