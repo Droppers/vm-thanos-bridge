@@ -43,7 +43,7 @@ func TestRenderStripsAndSubstitutes(t *testing.T) {
 	_, _ = w.Write([]byte(operatorConfig))
 	_ = w.Close()
 
-	out, err := Render(gz.Bytes(), map[string]string{"POD_NAME": "vmx-0", "SHARD": "0"})
+	out, err := Render(gz.Bytes(), map[string]string{"POD_NAME": "vm-0", "SHARD": "0"})
 	if err != nil {
 		t.Fatal(err)
 	}

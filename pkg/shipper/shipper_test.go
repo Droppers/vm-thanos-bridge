@@ -119,7 +119,7 @@ type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
 
-var ext = labels.FromStrings("prometheus_replica", "vmx-0")
+var ext = labels.FromStrings("prometheus_replica", "vm-0")
 
 func newShipper(t *testing.T, dir string, bkt objstore.Bucket, c *clock, mods ...func(*Options)) (*Shipper, *atomic.Int64) {
 	t.Helper()
@@ -423,9 +423,9 @@ func TestBucketScanIsReplicaAwareAndRequiresFullCoverage(t *testing.T) {
 	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "deduped"}, w06, w06+hour, old, "")
 	uploadMeta(t, bkt, map[string]string{}, w06+hour, w08, old, "")
 	// Other replica's raw block for 08:00-10:00: does not cover our data.
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-1"}, w08, w10, old, "")
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-1"}, w08, w10, old, "")
 	// Our own block covering only half of 10:00-12:00.
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w10, w10+hour, old, "")
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-0"}, w10, w10+hour, old, "")
 
 	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
 	prepare(t, s)
@@ -452,7 +452,7 @@ func TestBucketScanIsReplicaAwareAndRequiresFullCoverage(t *testing.T) {
 func TestBucketScanIgnoresBlocksMarkedForDeletion(t *testing.T) {
 	ctx := context.Background()
 	bkt := &faultyBucket{Bucket: objstore.NewInMemBucket()}
-	id := uploadMeta(t, bkt.Bucket, map[string]string{"prometheus_replica": "vmx-0"}, w06, w08, t0.Add(-3*time.Hour), "")
+	id := uploadMeta(t, bkt.Bucket, map[string]string{"prometheus_replica": "vm-0"}, w06, w08, t0.Add(-3*time.Hour), "")
 	_ = bkt.Bucket.Upload(ctx, id+"/"+blockbuilder.DeletionMarkFilename, strings.NewReader(`{"id":"x","deletion_time":1,"version":1}`))
 	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
 	prepare(t, s)
@@ -473,8 +473,8 @@ func TestBucketScanIgnoresBlocksMarkedForDeletion(t *testing.T) {
 func TestCoveredWindowWaitsForHandoffGrace(t *testing.T) {
 	ctx := context.Background()
 	bkt := objstore.NewInMemBucket()
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w06, w08, t0.Add(-3*time.Hour), "")   // long loaded
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vmx-0"}, w08, w10, t0.Add(-5*time.Minute), "") // just uploaded
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-0"}, w06, w08, t0.Add(-3*time.Hour), "")   // long loaded
+	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-0"}, w08, w10, t0.Add(-5*time.Minute), "") // just uploaded
 	c := &clock{t0}
 	s, _ := newShipper(t, t.TempDir(), bkt, c)
 	prepare(t, s)

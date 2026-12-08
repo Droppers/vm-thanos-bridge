@@ -79,7 +79,7 @@ func (f *fake) query(path string) string {
 	return f.queries[path]
 }
 
-var ext = labels.FromStrings("prometheus_replica", "vmx-0")
+var ext = labels.FromStrings("prometheus_replica", "vm-0")
 
 func setup(t *testing.T, opts func(base string) Options) (*fake, *grpc.ClientConn, *Server) {
 	t.Helper()
@@ -150,7 +150,7 @@ func TestRules(t *testing.T) {
 		t.Fatalf("alert: %v", a)
 	}
 	// External labels on the rule (Thanos Query deduplicates replicas with them), not on the instances.
-	if str(a.GetLabels()) != "prometheus_replica=vmx-0,severity=warning" || str(a.GetAnnotations()) != "summary=down" {
+	if str(a.GetLabels()) != "prometheus_replica=vm-0,severity=warning" || str(a.GetAnnotations()) != "summary=down" {
 		t.Errorf("rule labels %s annotations %s", str(a.GetLabels()), str(a.GetAnnotations()))
 	}
 	in := a.GetAlerts()
@@ -159,7 +159,7 @@ func TestRules(t *testing.T) {
 		t.Errorf("alert instances: %v", in)
 	}
 	rec := gs[0].GetRules()[1].GetRecording()
-	if rec == nil || rec.GetName() != "job:up:sum" || str(rec.GetLabels()) != "prometheus_replica=vmx-0" {
+	if rec == nil || rec.GetName() != "job:up:sum" || str(rec.GetLabels()) != "prometheus_replica=vm-0" {
 		t.Fatalf("recording rule: %v", rec)
 	}
 	if r := gs[1].GetRules()[0].GetRecording(); r.GetHealth() != "err" || r.GetLastError() != "boom" || r.GetLastEvaluation() != nil {
@@ -200,13 +200,13 @@ func TestTargets(t *testing.T) {
 	a := td.GetActiveTargets()[0]
 	if a.GetHealth() != thanospb.TargetHealth_DOWN || a.GetScrapePool() != "serviceMonitor/kubelet/1" || a.GetLastError() != "timeout" ||
 		a.GetLastScrapeDuration() != 11.367 || a.GetLastScrape().AsTime().Second() != 41 ||
-		str(a.GetLabels()) != "instance=10.0.0.1:10250,job=kubelet,prometheus_replica=vmx-0" || str(a.GetDiscoveredLabels()) != "prometheus_replica=vmx-0" {
+		str(a.GetLabels()) != "instance=10.0.0.1:10250,job=kubelet,prometheus_replica=vm-0" || str(a.GetDiscoveredLabels()) != "prometheus_replica=vm-0" {
 		t.Errorf("active target: %v", a)
 	}
 	if td.GetActiveTargets()[1].GetHealth() != thanospb.TargetHealth_UP {
 		t.Errorf("health up: %v", td.GetActiveTargets()[1])
 	}
-	if d := td.GetDroppedTargets()[0]; str(d.GetDiscoveredLabels()) != "__address__=10.0.0.3:80,prometheus_replica=vmx-0" {
+	if d := td.GetDroppedTargets()[0]; str(d.GetDiscoveredLabels()) != "__address__=10.0.0.3:80,prometheus_replica=vm-0" {
 		t.Errorf("dropped target: %v", d)
 	}
 	td = targets(t, c, thanospb.TargetsRequest_ACTIVE)

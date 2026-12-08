@@ -404,7 +404,7 @@ func TestQueryChecks(t *testing.T) {
 	query := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		if r.Form.Get("dedup") == "false" {
-			resp(w, ser("vmx-0", "1"), ser("vmx-1", "1.5"))
+			resp(w, ser("vm-0", "1"), ser("vm-1", "1.5"))
 			return
 		}
 		resp(w, `{"metric":{"job":"a"},"values":[[1000,"1"],[1060,"1"]]}`)
@@ -413,7 +413,7 @@ func TestQueryChecks(t *testing.T) {
 	frontend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		frontendDedup = append(frontendDedup, r.Form.Get("dedup"))
-		resp(w, ser("vmx-0", "1"), ser("vmx-1", "1.5"))
+		resp(w, ser("vm-0", "1"), ser("vm-1", "1.5"))
 	}))
 	defer frontend.Close()
 	var baselineQuery string
