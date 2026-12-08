@@ -761,9 +761,35 @@ func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 		}
 		res.merge(compareSeries(refSets[i], candSets[i], req.SkipChunks, int(req.Limit)))
 	}
+	if res.Mismatches[KindLimit] > 0 {
+		f.unlimited(ctx, req, res)
+	}
 	rep.Result = res
 	f.record(api, rep)
 	return rep
+}
+
+// unlimited explains a limit mismatch: the same request without limit (and
+// shards) is compared fully. If the series sets agree, only the choice of the
+// first series differs (e.g. Store Gateway's order), an expected difference.
+func (f *Fuzzer) unlimited(ctx context.Context, req *thanospb.SeriesRequest, res *Result) {
+	full := proto.Clone(req).(*thanospb.SeriesRequest)
+	full.Limit, full.ShardInfo = 0, nil
+	ref, err := f.series(ctx, "reference", f.ref, full)
+	if err != nil {
+		return
+	}
+	cand, err := f.series(ctx, "bridge", f.cand, full)
+	if err != nil {
+		return
+	}
+	u := compareSeries(ref, cand, full.GetSkipChunks(), 0)
+	u.Series, u.Samples = 0, 0
+	if u.OK() {
+		res.info("limit_order", res.Mismatches[KindLimit])
+		delete(res.Mismatches, KindLimit)
+	}
+	res.merge(u)
 }
 
 func (f *Fuzzer) labelNamesCase(ctx context.Context, cov []interval) *Report {

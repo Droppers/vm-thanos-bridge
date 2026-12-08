@@ -21,6 +21,7 @@ import (
 	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/prometheus/promql/parser"
 )
 
 // Query is a PromQL query with its relative tolerance against the reference.
@@ -76,20 +77,27 @@ type QueryOptions struct {
 	// queries can be compared exactly. 0 = no split.
 	FrontendSplitInterval time.Duration
 	ReferenceURL          string // Thanos Query of the reference stack ("" = skip that check)
-	Queries               []Query
-	Range                 time.Duration // default 6h
-	Step                  time.Duration // default 60s
-	Offset                time.Duration // end = now - Offset (default 2m)
-	DropLabels            []string      // ignored when matching series with the reference
-	AbsTol                float64       // default 1e-9
-	Timeout               time.Duration // per query (default 2m)
+	// ReplicaLabel of the reference stack (default prometheus_replica): its replicas are
+	// compared with each other as a baseline for the tolerance check (scrape timing makes
+	// e.g. apiserver rates differ between Prometheus replicas as much as from vmx).
+	ReplicaLabel string
+	Queries      []Query
+	Range        time.Duration // default 6h
+	Step         time.Duration // default 60s
+	Offset       time.Duration // end = now - Offset (default 2m)
+	DropLabels   []string      // ignored when matching series with the reference
+	AbsTol       float64       // default 1e-9
+	Timeout      time.Duration // per query (default 2m)
 }
 
 // QueryResult is the outcome of one query in the last round.
 type QueryResult struct {
 	Query     string       `json:"query"`
+	Tolerance float64      `json:"tolerance"`
 	Frontend  *PointResult `json:"frontend,omitempty"`
 	Reference *PointResult `json:"reference,omitempty"`
+	// Baseline compares the reference's replicas with each other (same tolerance).
+	Baseline *PointResult `json:"baseline,omitempty"`
 }
 
 // PointResult compares the points of two range query results.
@@ -139,11 +147,14 @@ func NewQueryChecker(opts QueryOptions, logger log.Logger, reg prometheus.Regist
 	if opts.Timeout <= 0 {
 		opts.Timeout = 2 * time.Minute
 	}
+	if opts.ReplicaLabel == "" {
+		opts.ReplicaLabel = "prometheus_replica"
+	}
 	f := promauto.With(reg)
 	return &QueryChecker{
 		opts: opts, hc: &http.Client{Timeout: opts.Timeout}, logger: logger,
 		checks: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_checks_total",
-			Help: "Query comparisons by check (frontend: Query vs Query Frontend, exact; reference: vs the reference stack, with tolerance) and result."},
+			Help: "Query comparisons by check (frontend: Query vs Query Frontend, exact; reference: vs the reference stack, with tolerance; baseline: the reference's replicas with each other, same tolerance) and result."},
 			[]string{"check", "result"}),
 		points: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_points_total", Help: "Points compared."}, []string{"check"}),
 		bad: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_query_bad_points_total",
@@ -183,7 +194,7 @@ func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
 	start := end - c.opts.Range.Milliseconds()
 	var out []QueryResult
 	for _, q := range c.opts.Queries {
-		qr := QueryResult{Query: q.Expr}
+		qr := QueryResult{Query: q.Expr, Tolerance: q.Tol}
 		vmx, err := c.rangeQuery(ctx, "query", c.opts.QueryURL, q.Expr, start, end, nil, nil)
 		if c.opts.FrontendURL != "" {
 			noDedup := url.Values{"dedup": {"false"}}
@@ -192,6 +203,7 @@ func (c *QueryChecker) Round(ctx context.Context, now time.Time) []QueryResult {
 		}
 		if c.opts.ReferenceURL != "" {
 			qr.Reference = c.check(ctx, "reference", q, vmx, err, start, end, c.opts.ReferenceURL, c.opts.DropLabels, q.Tol, nil)
+			qr.Baseline = c.baseline(ctx, q, start, end)
 		}
 		out = append(out, qr)
 	}
@@ -236,6 +248,77 @@ func (c *QueryChecker) check(ctx context.Context, check string, q Query, vmx mat
 
 // dropLabels re-keys a matrix without the given labels (keys are label strings
 // produced by seriesKey).
+// baseline compares the reference stack's replicas with each other: the query is
+// rewritten to keep the replica label through aggregations and run without dedup.
+func (c *QueryChecker) baseline(ctx context.Context, q Query, start, end int64) *PointResult {
+	expr, err := groupByReplica(q.Expr, c.opts.ReplicaLabel)
+	if err != nil {
+		return &PointResult{Error: err.Error()}
+	}
+	m, err := c.rangeQuery(ctx, "baseline", c.opts.ReferenceURL, expr, start, end, nil, url.Values{"dedup": {"false"}})
+	if err != nil {
+		c.checks.WithLabelValues("baseline", "error").Inc()
+		return &PointResult{Error: err.Error()}
+	}
+	// Split by replica (series keys without the replica and dropped labels).
+	byReplica := map[string]matrix{}
+	for k, pts := range m {
+		var lbls map[string]string
+		_ = json.Unmarshal([]byte(k), &lbls)
+		r := lbls[c.opts.ReplicaLabel]
+		delete(lbls, c.opts.ReplicaLabel)
+		for _, d := range c.opts.DropLabels {
+			delete(lbls, d)
+		}
+		if byReplica[r] == nil {
+			byReplica[r] = matrix{}
+		}
+		byReplica[r][seriesKey(lbls)] = pts
+	}
+	replicas := make([]string, 0, len(byReplica))
+	for r := range byReplica {
+		replicas = append(replicas, r)
+	}
+	sort.Strings(replicas)
+	if len(replicas) < 2 {
+		return &PointResult{Error: fmt.Sprintf("need 2 replicas, got %v", replicas)}
+	}
+	r := comparePoints(byReplica[replicas[0]], byReplica[replicas[1]], q.Tol, c.opts.AbsTol)
+	c.points.WithLabelValues("baseline").Add(float64(r.Points))
+	c.bad.WithLabelValues("baseline").Add(float64(r.BadPoints))
+	c.lastBad.WithLabelValues("baseline", q.Expr).Set(float64(r.BadPoints))
+	c.lastRel.WithLabelValues("baseline", q.Expr).Set(r.MaxRelDiff)
+	if r.BadPoints > 0 {
+		c.checks.WithLabelValues("baseline", "mismatch").Inc()
+	} else {
+		c.checks.WithLabelValues("baseline", "ok").Inc()
+	}
+	return r
+}
+
+// groupByReplica rewrites a query so the replica label survives aggregations
+// (added to "by" groupings and "on" vector matching).
+func groupByReplica(expr, label string) (string, error) {
+	e, err := parser.ParseExpr(expr)
+	if err != nil {
+		return "", err
+	}
+	parser.Inspect(e, func(n parser.Node, _ []parser.Node) error {
+		switch x := n.(type) {
+		case *parser.AggregateExpr:
+			if !x.Without && !slices.Contains(x.Grouping, label) {
+				x.Grouping = append(x.Grouping, label)
+			}
+		case *parser.BinaryExpr:
+			if vm := x.VectorMatching; vm != nil && vm.On && len(vm.MatchingLabels) > 0 && !slices.Contains(vm.MatchingLabels, label) {
+				vm.MatchingLabels = append(vm.MatchingLabels, label)
+			}
+		}
+		return nil
+	})
+	return e.String(), nil
+}
+
 func dropLabels(m matrix, drop []string) matrix {
 	out := matrix{}
 	for k, pts := range m {

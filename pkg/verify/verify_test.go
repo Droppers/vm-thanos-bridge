@@ -416,12 +416,20 @@ func TestQueryChecks(t *testing.T) {
 		resp(w, ser("vmx-0", "1"), ser("vmx-1", "1.5"))
 	}))
 	defer frontend.Close()
+	var baselineQuery string
 	reference := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.Form.Get("dedup") == "false" { // baseline: both replicas, one 10% off
+			baselineQuery = r.Form.Get("query")
+			resp(w, `{"metric":{"job":"a","prometheus_replica":"p-0"},"values":[[1000,"1"],[1060,"1"]]}`,
+				`{"metric":{"job":"a","prometheus_replica":"p-1"},"values":[[1000,"1.1"],[1060,"1"]]}`)
+			return
+		}
 		resp(w, `{"metric":{"job":"a","prometheus":"x"},"values":[[1000,"1.01"],[1060,"1.01"]]}`)
 	}))
 	defer reference.Close()
 	qc := NewQueryChecker(QueryOptions{QueryURL: query.URL, FrontendURL: frontend.URL, ReferenceURL: reference.URL,
-		Queries: []Query{{Expr: "up", Tol: 0.02}}, Step: time.Minute, DropLabels: []string{"prometheus_replica", "prometheus"}},
+		Queries: []Query{{Expr: "sum by (job) (up)", Tol: 0.02}}, Step: time.Minute, DropLabels: []string{"prometheus_replica", "prometheus"}},
 		log.NewNopLogger(), prometheus.NewRegistry())
 	res := qc.Round(context.Background(), time.UnixMilli(1_000_000))
 	if len(res) != 1 || res[0].Frontend == nil || res[0].Reference == nil {
@@ -432,6 +440,12 @@ func TestQueryChecks(t *testing.T) {
 	}
 	if r := res[0].Reference; r.Error != "" || r.BadPoints != 0 || r.Points != 2 || r.MaxRelDiff == 0 {
 		t.Errorf("reference: %+v", r)
+	}
+	if b := res[0].Baseline; b == nil || b.Error != "" || b.Points != 2 || b.BadPoints != 1 {
+		t.Errorf("baseline: %+v", b)
+	}
+	if baselineQuery != "sum by (job, prometheus_replica) (up)" {
+		t.Errorf("baseline query %q", baselineQuery)
 	}
 	if len(frontendDedup) != 1 || frontendDedup[0] != "false" {
 		t.Errorf("frontend must be queried with dedup=false, got %v", frontendDedup)
@@ -454,6 +468,22 @@ func TestSplitRangesLikeQueryFrontend(t *testing.T) {
 	for i := 1; i < len(got); i++ {
 		if (got[i][0]-1000)%(7*60_000) != 0 || got[i][0] != got[i-1][1]+7*60_000 {
 			t.Fatalf("misaligned split %v", got)
+		}
+	}
+}
+
+func TestGroupByReplica(t *testing.T) {
+	for in, want := range map[string]string{
+		"sum(up)":                                "sum by (prometheus_replica) (up)",
+		"count by (job) (max_over_time(up[5m]))": "count by (job, prometheus_replica) (max_over_time(up[5m]))",
+		"histogram_quantile(0.99, sum by (le, verb) (rate(x[5m])))": "histogram_quantile(0.99, sum by (le, verb, prometheus_replica) (rate(x[5m])))",
+		"sum without (pod) (x)":                  "sum without (pod) (x)",
+		"avg_over_time(x[15m])":                  "avg_over_time(x[15m])",
+		"sum by (a) (x) / on (a) sum by (a) (y)": "sum by (a, prometheus_replica) (x) / on (a, prometheus_replica) sum by (a, prometheus_replica) (y)",
+	} {
+		got, err := groupByReplica(in, "prometheus_replica")
+		if err != nil || got != want {
+			t.Errorf("%s: got %q (%v), want %q", in, got, err, want)
 		}
 	}
 }

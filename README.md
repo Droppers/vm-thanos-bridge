@@ -174,6 +174,9 @@ A container image can be built with `make image` (see [Development](#development
     depends on its start in Thanos) and both with `dedup=false` (penalty deduplication of HA replicas
     depends on the start too, and the frontend does not cache such requests); and stay within a per-query tolerance
     (`# tol=0.05` in the query file) of a reference stack such as Prometheus with the Thanos sidecar.
+    As a baseline, the reference's own replicas are compared with each other (the query rewritten to
+    group by the replica label): scrape timing makes some data (e.g. a load-balanced API server)
+    differ between Prometheus replicas as much as between Prometheus and VictoriaMetrics.
     Avoid queries selecting every series: uncached and sharded, they are expensive for Store Gateway.
 
 ## Monitoring
