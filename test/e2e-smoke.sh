@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # Verify the same samples through the live bridge and through Thanos Store Gateway.
+# VM_MODE=single (default) runs VictoriaMetrics single-node; VM_MODE=cluster runs vmstorage x2,
+# vminsert and vmselect, and points the bridge at vmselect.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+mode=${VM_MODE:-single}
+vm_version=${VM_VERSION:-v1.157.0}
 work=$(mktemp -d "${TMPDIR:-/tmp}/vmbridge-smoke.XXXXXXXX")
-vm=
+containers=()
+network=
 pids=()
 cleanup() {
   local status=$?
   if (( status != 0 )); then
-    if [[ -n "$vm" ]]; then docker logs "$vm" >&2 || true; fi
+    for c in ${containers[@]+"${containers[@]}"}; do echo "== container $c" >&2; docker logs "$c" 2>&1 | tail -50 >&2 || true; done
     for log in "$work"/*.log; do
       if [[ -f "$log" ]]; then echo "== $log" >&2; tail -100 "$log" >&2; fi
     done
   fi
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-  if [[ -n "$vm" ]]; then docker rm -fv "$vm" >/dev/null 2>&1 || true; fi
+  for c in ${containers[@]+"${containers[@]}"}; do docker rm -fv "$c" >/dev/null 2>&1 || true; done
+  if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null 2>&1 || true; fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -31,19 +37,53 @@ wait_for() {
   return 1
 }
 
-vm=$(docker run -d -p 127.0.0.1::8428 victoriametrics/victoria-metrics:v1.157.0 \
-  -retentionPeriod=3d -search.latencyOffset=0s)
-vm_url="http://$(docker port "$vm" 8428/tcp)"
-wait_for 'VictoriaMetrics health' curl -fs --max-time 2 -o /dev/null "$vm_url/health"
+case "$mode" in
+single)
+  vm=$(docker run -d -p 127.0.0.1::8428 "victoriametrics/victoria-metrics:$vm_version" \
+    -retentionPeriod=3d -search.latencyOffset=0s)
+  containers+=("$vm")
+  vm_url="http://$(docker port "$vm" 8428/tcp)"
+  health_url="$vm_url/health"
+  import_url="$vm_url/api/v1/import"
+  flush_url="$vm_url/internal/force_flush"
+  ;;
+cluster)
+  network=vmbridge-smoke-$$
+  docker network create "$network" >/dev/null
+  for i in 1 2; do
+    c=$(docker run -d --network "$network" --name "$network-storage-$i" \
+      "victoriametrics/vmstorage:$vm_version-cluster" -retentionPeriod=3d)
+    containers+=("$c")
+  done
+  nodes="$network-storage-1,$network-storage-2"
+  insert=$(docker run -d --network "$network" -p 127.0.0.1::8480 "victoriametrics/vminsert:$vm_version-cluster" \
+    -storageNode="${nodes//,/:8400,}:8400")
+  containers+=("$insert")
+  select=$(docker run -d --network "$network" -p 127.0.0.1::8481 "victoriametrics/vmselect:$vm_version-cluster" \
+    -storageNode="${nodes//,/:8401,}:8401" -search.latencyOffset=0s)
+  containers+=("$select")
+  select_root="http://$(docker port "$select" 8481/tcp)"
+  vm_url="$select_root/select/0/prometheus"
+  health_url="$select_root/health"
+  import_url="http://$(docker port "$insert" 8480/tcp)/insert/0/prometheus/api/v1/import"
+  flush_url= # vmstorage makes new data searchable within seconds
+  wait_for 'vminsert health' curl -fs --max-time 2 -o /dev/null "http://$(docker port "$insert" 8480/tcp)/health"
+  ;;
+*)
+  echo "unknown VM_MODE=$mode (single or cluster)" >&2
+  exit 2
+  ;;
+esac
+wait_for 'VictoriaMetrics health' curl -fs --max-time 2 -o /dev/null "$health_url"
 
 # Use the previous closed 2h window so the shipper can pick it up immediately.
 start=$(( $(date +%s) / 7200 * 7200 - 7200 ))
 for instance in a b; do
   printf '{"metric":{"__name__":"vmbridge_ci_smoke","instance":"%s"},"values":[3,7],"timestamps":[%d,%d]}\n' \
     "$instance" "$(( (start+1)*1000 ))" "$(( (start+2)*1000 ))"
-done | curl -fsS --max-time 10 --data-binary @- "$vm_url/api/v1/import"
+done | curl -fsS --max-time 10 --data-binary @- "$import_url"
 flush_ready() {
-  curl -fs --max-time 2 -o /dev/null "$vm_url/internal/force_flush" &&
+  { [[ -z "$flush_url" ]] || curl -fs --max-time 2 -o /dev/null "$flush_url"; } &&
     curl -fs --max-time 2 -G "$vm_url/api/v1/query" --data-urlencode 'query=sum(vmbridge_ci_smoke)' \
       --data-urlencode "time=$((start+2))" | jq -e '.data.result[0].value[1] == "14"' >/dev/null
 }

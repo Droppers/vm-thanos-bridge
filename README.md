@@ -8,21 +8,22 @@ Thanos for querying and long-term storage.
 
 ## Overview
 
-`vm-thanos-bridge` runs next to a VictoriaMetrics single-node instance and does for it what the
-thanos-sidecar does for Prometheus:
+`vm-thanos-bridge` runs next to VictoriaMetrics (a single-node instance, or a cluster's vmselect) and
+does for it what the thanos-sidecar does for Prometheus:
 
 * **Serves recent data** to Thanos Query over the Thanos StoreAPI and InfoAPI.
 * **Ships blocks**: every closed time window (2h by default) is turned into a Thanos-compatible
   TSDB block and uploaded to object storage, where Thanos Store Gateway and Compactor take over
   (compaction, downsampling, retention).
 * **Serves rules, alerts, targets and metric metadata** over the Thanos Rules, Targets and Metadata
-  APIs, from vmalert, vmagent/vmsingle and vmsingle, like the sidecar proxies them from Prometheus:
+  APIs, from vmalert, vmagent or vmsingle, and VictoriaMetrics, like the sidecar proxies them from
+  Prometheus:
   Thanos Query's `/api/v1/rules`, `/alerts`, `/targets` and `/metadata` (and Grafana's metric
   browser and data source rules) keep working.
 
 This combines the strengths of both systems. VictoriaMetrics scrapes and stores recent data with
 a small memory footprint, without a Prometheus TSDB head (vmsingle can scrape by itself, or receive
-from vmagent). Thanos keeps providing object storage, downsampling, long retention, deduplication
+from vmagent; larger setups use the cluster version). Thanos keeps providing object storage, downsampling, long retention, deduplication
 across replicas, and a single PromQL endpoint for Grafana and other clients. No Thanos Receive is
 needed.
 
@@ -43,7 +44,8 @@ needed.
   Grafana ──► Thanos Query ────────────► Store Gateway
 ```
 
-Arrows point from the component that calls or writes to the one it uses. Queries keep full PromQL
+Arrows point from the component that calls or writes to the one it uses. With the cluster version,
+the bridges read from vmselect instead (see [VictoriaMetrics cluster](#victoriametrics-cluster)). Queries keep full PromQL
 semantics: Thanos Query evaluates PromQL itself and only asks the bridge for raw samples, exactly as
 it does with a sidecar.
 
@@ -129,7 +131,8 @@ Prometheus: all ServiceMonitors, PodMonitors, Probes and ScrapeConfigs keep work
 ### Requirements
 
 * VictoriaMetrics single-node (tested with v1.157.0), scraping by itself (`-promscrape.config`) or
-  fed by vmagent. vmalert (same version) for rules and alerts.
+  fed by vmagent, or VictoriaMetrics cluster (tested with v1.157.0-cluster; see
+  [VictoriaMetrics cluster](#victoriametrics-cluster)). vmalert (same version) for rules and alerts.
 * Thanos Query, Store Gateway and Compactor (tested with v0.42.x).
 * Object storage supported by [thanos-io/objstore](https://github.com/thanos-io/objstore)
   (S3, GCS, Azure Blob, ...), configured in the same format as for the Thanos sidecar.
@@ -169,13 +172,50 @@ thanos compact \
   ...
 ```
 
+### VictoriaMetrics cluster
+
+The bridge also works with the cluster version: point `--vm.url` at vmselect, including the tenant.
+In a cluster, vmagent scrapes, so targets come from vmagent:
+
+```sh
+vm-thanos-bridge run \
+  --vm.url=http://vmselect:8481/select/0/prometheus \
+  --targets.url=http://vmagent:8429 \
+  --rules.url=http://vmalert:8880 \
+  --label=prometheus_replica=$(POD_NAME) \
+  ...
+```
+
+* **Topology.** The bridges only read from vmselect; replication and deduplication of the data are
+  the cluster's business. Run two bridges (e.g. a StatefulSet of 2 with
+  `--shipper.stagger-per-ordinal`) with different replica labels: both serve the StoreAPI and both
+  ship the same blocks, which the Compactor deduplicates. A single bridge works too: while it is
+  down, Thanos Query has only the data already in the bucket, and the shipper catches up afterwards
+  (within `--shipper.max-catch-up`).
+* **Unavailable vmstorage nodes.** vmselect would answer series and label requests with whatever the
+  reachable nodes have. The bridge asks for `deny_partial_response=1` and treats partial responses as
+  errors, so Thanos Query sees the bridge as unavailable instead of getting incomplete data, and
+  block builds are retried instead of shipping incomplete blocks.
+* **Health and targets.** Readiness checks vmselect's `/health`. vmselect has no targets API: without
+  `--targets.url`, the Targets API is disabled. Metric metadata is read from vmselect; it is empty
+  unless metadata reaches your cluster (`--metadata.url=none` disables the API).
+* **Deduplication of HA vmagents.** If two vmagents write the same series, configure
+  `-dedup.minScrapeInterval` on vmstorage and vmselect, as VictoriaMetrics recommends: the bridge
+  exports what vmselect returns.
+* **Tenants.** One bridge per tenant (`/select/<accountID>/prometheus`), with the tenant as an
+  external label, e.g. `--label=tenant=<accountID>`.
+* **Export limits.** Every window is exported once per bridge, split by metric name on large
+  instances (`--shipper.series-per-shard`). vmselect's export limits (`-search.maxExportSeries`,
+  `-search.maxExportDuration`) must allow one such request. With replication, `series/count` counts
+  every replica, so the automatic split may use more requests than needed.
+
 ## Configuration
 
 ### `vm-thanos-bridge run`
 
 | Flag | Default | Description |
 |---|---|---|
-| `--vm.url` | `http://localhost:8428` | VictoriaMetrics single-node URL |
+| `--vm.url` | `http://localhost:8428` | VictoriaMetrics URL: single-node, or vmselect with the tenant (`http://vmselect:8481/select/0/prometheus`) |
 | `--vm.timeout` | `30m` | HTTP timeout for VictoriaMetrics requests (window exports can take minutes) |
 | `--label` | | External label `name=value`, repeatable |
 | `--replica-label` | `prometheus_replica` | External label(s) Thanos deduplicates on, repeatable |
@@ -206,7 +246,7 @@ thanos compact \
 | `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
 | `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
 | `--rules.url` | | vmalert URL for the Thanos Rules API (rules and alerts); disabled when empty |
-| `--targets.url` | `--vm.url` | URL serving `/api/v1/targets` for the Thanos Targets API (vmagent if it scrapes); `none` disables it |
+| `--targets.url` | `--vm.url` | URL serving `/api/v1/targets` for the Thanos Targets API (vmagent if it scrapes); disabled by default for vmselect; `none` disables it |
 | `--metadata.url` | `--vm.url` | URL serving `/api/v1/metadata` for the Thanos Metadata API; `none` disables it |
 | `--log.level` | `info` | `debug`, `info` or `warn` |
 
@@ -338,14 +378,17 @@ Tested with:
 | Component | Versions |
 |---|---|
 | VictoriaMetrics single-node, vmalert, vmagent | v1.157.0 |
+| VictoriaMetrics cluster (vmselect, vminsert, vmstorage; replication factor 1 and 2) | v1.157.0-cluster |
 | Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.4, v0.42.5 |
 | Prometheus Operator configuration (`promconfig-sync`) | the `prometheus.yaml.gz` secret format of current releases |
 
 The bridge depends only on documented contracts, not on Thanos' or VictoriaMetrics' Go packages:
 
 * **VictoriaMetrics:** `/api/v1/export` (JSON lines; `null` for staleness markers;
-  `reduce_mem_usage`), `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`,
-  `/api/v1/targets`, `/api/v1/metadata` and `/health`; vmalert's `/api/v1/rules`.
+  `reduce_mem_usage`), `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`,
+  `/api/v1/label/<name>/values`, `/api/v1/targets`, `/api/v1/metadata` and `/health`; for the
+  cluster, the same below `/select/<tenant>/prometheus`, `deny_partial_response` and `isPartial`;
+  vmalert's `/api/v1/rules`.
 * **Thanos:** the StoreAPI, InfoAPI, Rules, Targets and Metadata protobuf definitions (Go code
   generated from Thanos v0.42.5's `.proto` files with protobuf-go; `make proto` regenerates them),
   the Prometheus TSDB block format with Thanos' `meta.json`, and the object storage layout read by
@@ -403,7 +446,7 @@ make build        # bin/vm-thanos-bridge and bin/loadgen (synthetic data generat
 make image        # container image for the host architecture
 make push REGISTRY=ghcr.io/<you> TAG=<tag>   # multi-arch image
 make dist         # release archives for linux/darwin, amd64/arm64, with checksums
-make smoke        # Docker + Thanos on PATH: query live samples and shipped blocks
+make smoke        # Docker + Thanos on PATH: query live samples and shipped blocks (VM_MODE=cluster: vmselect)
 make e2e          # Docker: synthetic data → bridge blocks → Thanos compactor → bucket verify
 make shardcheck   # compare the sharding hash with Thanos' implementation
 make proto        # regenerate pkg/thanospb from a pinned Thanos version
@@ -419,7 +462,8 @@ archives, pushes the multi-arch image to `ghcr.io` and creates the GitHub releas
 changelog section as notes.
 
 [GitHub Actions](https://github.com/Droppers/vm-thanos-bridge/actions/workflows/ci.yml) runs
-Go vet, race-enabled tests, and `make smoke` on pull requests and pushes to `main`.
+Go vet, race-enabled tests, and `make smoke` (single-node and cluster) on pull requests and pushes
+to `main`.
 To run the longer lifecycle test on GitHub, dispatch the CI workflow with `compaction` enabled.
 
 ## License

@@ -1,4 +1,5 @@
-// Package vm is a small streaming client for the VictoriaMetrics single-node HTTP API.
+// Package vm is a small streaming client for the VictoriaMetrics HTTP API, single-node or
+// cluster (vmselect: use http://vmselect:8481/select/<accountID>/prometheus as base URL).
 //
 // Only the endpoints needed by the bridge are implemented:
 //   - /api/v1/export          (raw samples, JSON lines, streamed)
@@ -72,7 +73,14 @@ func FormatTime(ms int64) string {
 	return fmt.Sprintf("%s%d.%03d", sign, u/1000, u%1000)
 }
 
+// IsCluster reports whether the base URL points at vmselect (/select/<tenant>/...).
+func (c *Client) IsCluster() bool { return strings.Contains(c.base.Path, "/select/") }
+
 func (c *Client) post(ctx context.Context, path string, form url.Values) (*http.Response, error) {
+	// vmselect otherwise answers with whatever the reachable vmstorage nodes have when
+	// some are down (marked only by "isPartial" in JSON responses, not at all in exports
+	// of listed names): fail instead. Single-node VictoriaMetrics ignores the argument.
+	form.Set("deny_partial_response", "1")
 	u := *c.base
 	u.Path += path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
@@ -96,6 +104,9 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (*http.
 // Healthy returns nil if VictoriaMetrics answers on /health.
 func (c *Client) Healthy(ctx context.Context) error {
 	u := *c.base
+	if i := strings.Index(u.Path, "/select/"); i >= 0 {
+		u.Path = u.Path[:i] // vmselect serves /health at its root only
+	}
 	u.Path += "/health"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
@@ -260,6 +271,9 @@ func (c *Client) SeriesCount(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if v.GetBool("isPartial") {
+		return 0, errPartial("/api/v1/series/count")
+	}
 	arr := v.GetArray("data")
 	if len(arr) == 0 {
 		return 0, nil
@@ -386,6 +400,12 @@ func sortDedup(s *Series) {
 	s.Timestamps, s.Values = ts, vs
 }
 
+// errPartial reports a partial vmselect response (some vmstorage nodes unavailable),
+// in case deny_partial_response was not honoured.
+func errPartial(path string) error {
+	return fmt.Errorf("%s: partial response (some vmstorage nodes are unavailable)", path)
+}
+
 // SeriesLabels returns label sets of series matching the selectors in the time range.
 func (c *Client) SeriesLabels(ctx context.Context, selectors []string, startMs, endMs int64, limit int) ([]labels.Labels, error) {
 	form := timeForm(selectors, startMs, endMs, limit)
@@ -405,6 +425,9 @@ func (c *Client) SeriesLabels(ctx context.Context, selectors []string, startMs, 
 	}
 	if st := string(v.GetStringBytes("status")); st != "success" {
 		return nil, fmt.Errorf("series: status %q: %s", st, v.GetStringBytes("error"))
+	}
+	if v.GetBool("isPartial") {
+		return nil, errPartial("/api/v1/series")
 	}
 	data := v.GetArray("data")
 	out := make([]labels.Labels, 0, len(data))
@@ -453,6 +476,9 @@ func (c *Client) stringList(ctx context.Context, path string, form url.Values) (
 	}
 	if st := string(v.GetStringBytes("status")); st != "success" {
 		return nil, fmt.Errorf("%s: status %q: %s", path, st, v.GetStringBytes("error"))
+	}
+	if v.GetBool("isPartial") {
+		return nil, errPartial(path)
 	}
 	data := v.GetArray("data")
 	out := make([]string, 0, len(data))

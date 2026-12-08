@@ -183,3 +183,80 @@ func TestExportStopsEarlyOnCallbackError(t *testing.T) {
 		t.Fatalf("export kept reading after the error: %s", d)
 	}
 }
+
+func TestClusterURLs(t *testing.T) {
+	var paths []string
+	var denied []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		paths = append(paths, r.URL.Path)
+		denied = append(denied, r.Form.Get("deny_partial_response"))
+		switch {
+		case r.URL.Path == "/health":
+			_, _ = io.WriteString(w, "OK")
+		case strings.HasSuffix(r.URL.Path, "/api/v1/export"):
+			_, _ = io.WriteString(w, `{"metric":{"__name__":"m"},"values":[1],"timestamps":[1000]}`+"\n")
+		case strings.HasSuffix(r.URL.Path, "/api/v1/series/count"):
+			_, _ = io.WriteString(w, `{"status":"success","isPartial":false,"data":[3]}`)
+		default:
+			_, _ = io.WriteString(w, `{"status":"success","isPartial":false,"data":[]}`)
+		}
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/select/0/prometheus", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.IsCluster() {
+		t.Fatal("vmselect URL not recognised")
+	}
+	ctx := context.Background()
+	if err := c.Healthy(ctx); err != nil {
+		t.Fatalf("health: %v", err)
+	}
+	_ = c.Export(ctx, []string{AllSeriesSelector}, 0, 1000, func(*Series) error { return nil })
+	_, _ = c.SeriesLabels(ctx, []string{AllSeriesSelector}, 0, 1000, 0)
+	_, _ = c.LabelNames(ctx, nil, 0, 1000, 0)
+	_, _ = c.LabelValues(ctx, "job", nil, 0, 1000, 0)
+	if n, err := c.SeriesCount(ctx); err != nil || n != 3 {
+		t.Fatalf("series count: %d %v", n, err)
+	}
+	want := []string{"/health", "/select/0/prometheus/api/v1/export", "/select/0/prometheus/api/v1/series",
+		"/select/0/prometheus/api/v1/labels", "/select/0/prometheus/api/v1/label/job/values", "/select/0/prometheus/api/v1/series/count"}
+	if strings.Join(paths, " ") != strings.Join(want, " ") {
+		t.Fatalf("paths %v, want %v", paths, want)
+	}
+	for i, d := range denied[1:] {
+		if d != "1" {
+			t.Errorf("%s without deny_partial_response=1", paths[i+1])
+		}
+	}
+	if single, _ := New(srv.URL, 0); single.IsCluster() {
+		t.Error("single-node URL taken for vmselect")
+	}
+}
+
+func TestPartialResponsesAreErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/series/count") {
+			_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":[3]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":[]}`)
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL+"/select/0/prometheus", 0)
+	ctx := context.Background()
+	if _, err := c.SeriesLabels(ctx, []string{AllSeriesSelector}, 0, 1000, 0); err == nil {
+		t.Error("series: partial response accepted")
+	}
+	if _, err := c.LabelNames(ctx, nil, 0, 1000, 0); err == nil {
+		t.Error("label names: partial response accepted")
+	}
+	if _, err := c.LabelValues(ctx, "job", nil, 0, 1000, 0); err == nil {
+		t.Error("label values: partial response accepted")
+	}
+	if _, err := c.SeriesCount(ctx); err == nil {
+		t.Error("series count: partial response accepted")
+	}
+}

@@ -123,15 +123,19 @@ func (s *Server) get(ctx context.Context, base, path string, q url.Values, v any
 		return status.Error(codes.Unavailable, err.Error())
 	}
 	var env struct {
-		Status string          `json:"status"`
-		Error  string          `json:"error"`
-		Data   json.RawMessage `json:"data"`
+		Status    string          `json:"status"`
+		Error     string          `json:"error"`
+		IsPartial bool            `json:"isPartial"` // vmselect with unavailable vmstorage nodes
+		Data      json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return status.Errorf(codes.Unavailable, "%s: %s: %.200s", path, resp.Status, body)
 	}
 	if env.Status != "success" {
 		return status.Errorf(codes.Unavailable, "%s: %s: %s", path, resp.Status, env.Error)
+	}
+	if env.IsPartial {
+		return status.Errorf(codes.Unavailable, "%s: partial response (some vmstorage nodes are unavailable)", path)
 	}
 	if err := json.Unmarshal(env.Data, v); err != nil {
 		return status.Errorf(codes.Internal, "%s: decode: %v", path, err)
@@ -345,7 +349,7 @@ func (s *Server) Targets(r *thanospb.TargetsRequest, srv thanospb.Targets_Target
 // MetricMetadata implements thanos.Metadata: HELP/TYPE/UNIT per metric name.
 func (s *Server) MetricMetadata(r *thanospb.MetricMetadataRequest, srv thanospb.Metadata_MetricMetadataServer) (err error) {
 	defer func() { s.observe("metadata", err) }()
-	q := url.Values{}
+	q := url.Values{"deny_partial_response": {"1"}} // vmselect; ignored elsewhere
 	if r.GetMetric() != "" {
 		q.Set("metric", r.GetMetric())
 	}

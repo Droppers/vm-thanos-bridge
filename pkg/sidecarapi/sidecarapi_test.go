@@ -226,8 +226,8 @@ func TestMetadata(t *testing.T) {
 		req   *thanospb.MetricMetadataRequest
 		query string
 	}{
-		{&thanospb.MetricMetadataRequest{Limit: -1}, ""},
-		{&thanospb.MetricMetadataRequest{Metric: "up_time_seconds", Limit: 5}, "limit=5&metric=up_time_seconds"},
+		{&thanospb.MetricMetadataRequest{Limit: -1}, "deny_partial_response=1"},
+		{&thanospb.MetricMetadataRequest{Metric: "up_time_seconds", Limit: 5}, "deny_partial_response=1&limit=5&metric=up_time_seconds"},
 	} {
 		stream, err := c.MetricMetadata(context.Background(), tc.req)
 		if err != nil {
@@ -255,6 +255,18 @@ func TestErrorsAreUnavailable(t *testing.T) {
 		_, err = stream.Recv()
 	}
 	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("want Unavailable, got %v", err)
+	}
+}
+
+func TestPartialVMSelectResponseIsAnError(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{}}`)
+	}))
+	defer hs.Close()
+	s := New(Options{MetadataURL: hs.URL}, log.NewNopLogger(), prometheus.NewRegistry())
+	var data map[string]any
+	if err := s.get(context.Background(), hs.URL, "/api/v1/metadata", nil, &data); status.Code(err) != codes.Unavailable {
 		t.Fatalf("want Unavailable, got %v", err)
 	}
 }

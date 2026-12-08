@@ -209,9 +209,9 @@ func (f *Fuzzer) RefreshCoverage(ctx context.Context) error {
 		blocks = append(blocks, iv)
 	}
 	lo, hi := now.Add(-f.opts.MaxAge).UnixMilli(), now.Add(-time.Minute).UnixMilli()
-	if len(blocks) > 0 {
-		// The oldest window is the next one Store Gateway drops (24h after its
-		// deletion mark): a request drawn from it could race with that.
+	if len(blocks) > 0 && blocks[0].min < now.Add(-12*time.Hour).UnixMilli() {
+		// The oldest window of a long coverage is the next one Store Gateway drops
+		// (24h after its deletion mark): a request drawn from it could race with that.
 		lo = max(lo, blocks[0].min+f.opts.ChunkWindow.Milliseconds())
 	}
 	var merged []interval

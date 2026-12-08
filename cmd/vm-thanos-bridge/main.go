@@ -154,7 +154,7 @@ func cmdRun(args []string) error {
 	var (
 		extLabels      multiFlag
 		logLevel       = fs.String("log.level", "info", "debug|info|warn")
-		vmURL          = fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics single-node URL")
+		vmURL          = fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics URL: single-node, or vmselect with tenant, e.g. http://vmselect:8481/select/0/prometheus")
 		vmTimeout      = fs.Duration("vm.timeout", 30*time.Minute, "HTTP timeout for VictoriaMetrics requests (window exports can be long)")
 		grpcAddr       = fs.String("grpc.address", ":10901", "StoreAPI/InfoAPI listen address")
 		httpAddr       = fs.String("http.address", ":10902", "metrics/health listen address")
@@ -183,7 +183,7 @@ func cmdRun(args []string) error {
 		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
 		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
 		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")
-		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url; \"none\" disables it), e.g. vmagent")
+		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url, or disabled if that is vmselect; \"none\" disables it), e.g. vmagent")
 		metadataURL    = fs.String("metadata.url", "", "URL serving /api/v1/metadata for the Thanos Metadata API (default --vm.url; \"none\" disables it)")
 	)
 	var replicaLabels multiFlag
@@ -285,7 +285,12 @@ func cmdRun(args []string) error {
 		}
 		return u
 	}
-	api := sidecarapi.New(sidecarapi.Options{ExternalLabels: ext, RulesURL: *rulesURL, TargetsURL: orDefault(*targetsURL),
+	targets := orDefault(*targetsURL)
+	if *targetsURL == "" && vmc.IsCluster() {
+		targets = "" // vmselect has no targets API: in a cluster, vmagent scrapes
+		level.Info(logger).Log("msg", "Targets API disabled: --vm.url is vmselect; set --targets.url to vmagent to enable it")
+	}
+	api := sidecarapi.New(sidecarapi.Options{ExternalLabels: ext, RulesURL: *rulesURL, TargetsURL: targets,
 		MetadataURL: orDefault(*metadataURL)}, log.With(logger, "component", "sidecar-api"), reg)
 	api.Register(srv)
 	thanospb.RegisterInfoServer(srv, &infoServer{st: st, api: api})

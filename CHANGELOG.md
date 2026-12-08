@@ -29,3 +29,8 @@ First public release.
 - `verify`: continuous correctness checks, a differential fuzzer (bridge vs Store Gateway on the same
   windows) and query checks (Thanos Query vs Query Frontend, and vs a reference stack).
 - `version` and the `vmbridge_build_info` metric.
+- VictoriaMetrics cluster support: `--vm.url` can point at vmselect
+  (`/select/<tenant>/prometheus`). Requests are sent with `deny_partial_response=1` and partial
+  responses are errors (no incomplete label/series answers or blocks when vmstorage nodes are
+  unavailable), readiness uses vmselect's `/health`, and the Targets API is disabled by default for
+  vmselect URLs. The smoke test runs against single-node and cluster.
