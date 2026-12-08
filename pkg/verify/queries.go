@@ -275,15 +275,29 @@ func (c *QueryChecker) baseline(ctx context.Context, q Query, start, end int64) 
 		}
 		byReplica[r][seriesKey(lbls)] = pts
 	}
+	// The two replicas with the most points (not e.g. the compactor's deduplicated
+	// blocks, which carry their own replica value and cover only older data).
+	points := func(m matrix) (n int) {
+		for _, pts := range m {
+			n += len(pts)
+		}
+		return n
+	}
 	replicas := make([]string, 0, len(byReplica))
 	for r := range byReplica {
 		replicas = append(replicas, r)
 	}
-	sort.Strings(replicas)
+	sort.Slice(replicas, func(i, j int) bool {
+		if pi, pj := points(byReplica[replicas[i]]), points(byReplica[replicas[j]]); pi != pj {
+			return pi > pj
+		}
+		return replicas[i] < replicas[j]
+	})
 	if len(replicas) < 2 {
 		return &PointResult{Error: fmt.Sprintf("need 2 replicas, got %v", replicas)}
 	}
-	r := comparePoints(byReplica[replicas[0]], byReplica[replicas[1]], q.Tol, c.opts.AbsTol)
+	// Only where both replicas have a value: gaps are restarts, not differences in the data.
+	r := comparePointsCommon(byReplica[replicas[0]], byReplica[replicas[1]], q.Tol, c.opts.AbsTol)
 	c.points.WithLabelValues("baseline").Add(float64(r.Points))
 	c.bad.WithLabelValues("baseline").Add(float64(r.BadPoints))
 	c.lastBad.WithLabelValues("baseline", q.Expr).Set(float64(r.BadPoints))
@@ -469,6 +483,26 @@ func parseVal(s string) float64 {
 		return math.NaN()
 	}
 	return v
+}
+
+// comparePointsCommon is comparePoints restricted to the points both have.
+func comparePointsCommon(a, b matrix, tol, abs float64) *PointResult {
+	ca, cb := matrix{}, matrix{}
+	for k, pa := range a {
+		pb, ok := b[k]
+		if !ok {
+			continue
+		}
+		for t, v := range pa {
+			if w, ok := pb[t]; ok {
+				if ca[k] == nil {
+					ca[k], cb[k] = map[int64]string{}, map[int64]string{}
+				}
+				ca[k][t], cb[k][t] = v, w
+			}
+		}
+	}
+	return comparePoints(ca, cb, tol, abs)
 }
 
 // comparePoints compares two matrices. tol < 0 means exact (string equality).

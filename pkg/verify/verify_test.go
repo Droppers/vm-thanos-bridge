@@ -421,7 +421,8 @@ func TestQueryChecks(t *testing.T) {
 		_ = r.ParseForm()
 		if r.Form.Get("dedup") == "false" { // baseline: both replicas, one 10% off
 			baselineQuery = r.Form.Get("query")
-			resp(w, `{"metric":{"job":"a","prometheus_replica":"p-0"},"values":[[1000,"1"],[1060,"1"]]}`,
+			resp(w, `{"metric":{"job":"a","prometheus_replica":"deduped"},"values":[[1000,"5"]]}`, // compactor: ignored
+				`{"metric":{"job":"a","prometheus_replica":"p-0"},"values":[[1000,"1"],[1060,"1"],[1120,"1"]]}`,
 				`{"metric":{"job":"a","prometheus_replica":"p-1"},"values":[[1000,"1.1"],[1060,"1"]]}`)
 			return
 		}
