@@ -38,6 +38,7 @@ import (
 	"github.com/Droppers/vm-thanos-bridge/pkg/blockbuilder"
 	"github.com/Droppers/vm-thanos-bridge/pkg/promconfig"
 	"github.com/Droppers/vm-thanos-bridge/pkg/shipper"
+	"github.com/Droppers/vm-thanos-bridge/pkg/sidecarapi"
 	"github.com/Droppers/vm-thanos-bridge/pkg/store"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
@@ -179,6 +180,9 @@ func cmdRun(args []string) error {
 		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on start to never upload overlapping blocks")
 		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
 		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
+		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")
+		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url; \"none\" disables it), e.g. vmagent")
+		metadataURL    = fs.String("metadata.url", "", "URL serving /api/v1/metadata for the Thanos Metadata API (default --vm.url; \"none\" disables it)")
 	)
 	var replicaLabels multiFlag
 	fs.Var(&extLabels, "label", "external label name=value (repeatable), e.g. prometheus_replica=$(POD_NAME)")
@@ -269,7 +273,19 @@ func cmdRun(args []string) error {
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
 	)
 	thanospb.RegisterStoreServer(srv, st)
-	thanospb.RegisterInfoServer(srv, st)
+	orDefault := func(u string) string {
+		switch u {
+		case "none":
+			return ""
+		case "":
+			return *vmURL
+		}
+		return u
+	}
+	api := sidecarapi.New(sidecarapi.Options{ExternalLabels: ext, RulesURL: *rulesURL, TargetsURL: orDefault(*targetsURL),
+		MetadataURL: orDefault(*metadataURL)}, log.With(logger, "component", "sidecar-api"), reg)
+	api.Register(srv)
+	thanospb.RegisterInfoServer(srv, &infoServer{st: st, api: api})
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(srv, hs)
@@ -319,6 +335,22 @@ func cmdRun(args []string) error {
 		_ = bkt.Close()
 	}
 	return nil
+}
+
+// infoServer advertises the StoreAPI and the enabled Rules/Targets/Metadata APIs.
+type infoServer struct {
+	thanospb.UnimplementedInfoServer
+	st  *store.Store
+	api *sidecarapi.Server
+}
+
+func (i *infoServer) Info(ctx context.Context, r *thanospb.InfoRequest) (*thanospb.InfoResponse, error) {
+	resp, err := i.st.Info(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	i.api.ExtendInfo(resp)
+	return resp, nil
 }
 
 // ---------------------------------------------------------------------------

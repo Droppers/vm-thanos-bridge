@@ -1,0 +1,50 @@
+// Generated from github.com/thanos-io/thanos@v0.42.5/pkg/metadata/metadatapb/rpc.proto by hack/gen-thanospb.py (gogoproto options removed).
+// Copyright (c) The Thanos Authors.
+// Licensed under the Apache License 2.0.
+
+syntax = "proto3";
+package thanos;
+
+option go_package = "github.com/Droppers/vm-thanos-bridge/pkg/thanospb";
+
+import "thanos_store_types.proto";
+
+
+
+// Do not generate XXX fields to reduce memory footprint and opening a door
+// for zero-copy casts to/from prometheus data types.
+
+service Metadata {
+  rpc MetricMetadata(MetricMetadataRequest) returns (stream MetricMetadataResponse);
+}
+
+message MetricMetadataRequest {
+  string metric = 1;
+  int32 limit = 2;
+  PartialResponseStrategy partial_response_strategy = 3;
+}
+
+message MetricMetadataResponse {
+  oneof result {
+    /// A collection of metric metadata entries.
+    MetricMetadata metadata = 1;
+
+    /// warning is considered an information piece in place of series for warning purposes.
+    /// It is used to warn metadata API users about suspicious cases or partial response (if enabled).
+    string warning = 2;
+  }
+}
+
+message MetricMetadata {
+  map<string, MetricMetadataEntry> metadata = 1;
+}
+
+message MetricMetadataEntry {
+  repeated Meta metas = 2;
+}
+
+message Meta {
+  string type = 1;
+  string help = 2;
+  string unit = 3;
+}

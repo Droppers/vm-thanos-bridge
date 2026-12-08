@@ -15,6 +15,10 @@ thanos-sidecar does for Prometheus:
 * **Ships blocks**: every closed time window (2h by default) is turned into a Thanos-compatible
   TSDB block and uploaded to object storage, where Thanos Store Gateway and Compactor take over
   (compaction, downsampling, retention).
+* **Serves rules, alerts, targets and metric metadata** over the Thanos Rules, Targets and Metadata
+  APIs, from vmalert, vmagent/vmsingle and vmsingle, like the sidecar proxies them from Prometheus:
+  Thanos Query's `/api/v1/rules`, `/alerts`, `/targets` and `/metadata` (and Grafana's metric
+  browser and data source rules) keep working.
 
 This combines the strengths of both systems. vmagent and vmsingle scrape and store recent data
 with a small memory footprint, without a Prometheus TSDB head. Thanos keeps providing object
@@ -150,6 +154,9 @@ A container image can be built with `make image` (see [Development](#development
 | `--shipper.scan-bucket` | `true` | Scan the bucket on start so overlapping blocks are never uploaded |
 | `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
 | `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
+| `--rules.url` | | vmalert URL for the Thanos Rules API (rules and alerts); disabled when empty |
+| `--targets.url` | `--vm.url` | URL serving `/api/v1/targets` for the Thanos Targets API (vmagent if it scrapes); `none` disables it |
+| `--metadata.url` | `--vm.url` | URL serving `/api/v1/metadata` for the Thanos Metadata API; `none` disables it |
 | `--log.level` | `info` | `debug`, `info` or `warn` |
 
 ### Other commands
@@ -304,7 +311,11 @@ compaction and downsampling with a strict compactor (`make e2e`).
   independent of their order: a value beats a staleness marker, then the larger value wins.
 * **Late samples.** Samples arriving after their window has been shipped remain in VictoriaMetrics
   only.
-* **Sidecar APIs.** The metadata, exemplars, targets and rules APIs are not implemented.
+* **Exemplars.** VictoriaMetrics does not store exemplars; the Exemplars API is not implemented.
+* **Targets.** With `-promscrape.dropOriginalLabels` (saves memory with many dropped targets),
+  VictoriaMetrics reports neither discovered labels nor dropped targets. Thanos Query's target
+  deduplication orders targets by their discovered labels, so targets sharing a scrape URL (e.g. a
+  kubelet selected by several Services) may then be listed once per replica.
 
 ## Development
 

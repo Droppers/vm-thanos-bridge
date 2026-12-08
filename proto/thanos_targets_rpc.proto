@@ -1,0 +1,74 @@
+// Generated from github.com/thanos-io/thanos@v0.42.5/pkg/targets/targetspb/rpc.proto by hack/gen-thanospb.py (gogoproto options removed).
+// Copyright (c) The Thanos Authors.
+// Licensed under the Apache License 2.0.
+
+syntax = "proto3";
+package thanos;
+
+option go_package = "github.com/Droppers/vm-thanos-bridge/pkg/thanospb";
+
+import "thanos_store_types.proto";
+import "thanos_label_types.proto";
+import "google/protobuf/timestamp.proto";
+
+
+
+// Do not generate XXX fields to reduce memory footprint and opening a door
+// for zero-copy casts to/from prometheus data types.
+
+/// Targets represents API that is responsible for gathering targets and their states.
+service Targets {
+    /// Targets has info for all targets.
+    /// Returned targets are expected to include external labels.
+    rpc Targets (TargetsRequest) returns (stream TargetsResponse);
+}
+
+message TargetsRequest {
+    enum State {
+        ANY = 0;
+        /// This will make sure strings.ToLower(.String()) will match 'active' and 'dropped' values for
+        /// Prometheus HTTP API.
+        ACTIVE = 1;
+        DROPPED = 2;
+    }
+    State state = 1;
+    PartialResponseStrategy partial_response_strategy = 2;
+}
+
+message TargetsResponse {
+    oneof result {
+        /// structure with targets. It is up to server implementation to decide how many of those to put here within single frame.
+        TargetDiscovery targets = 1;
+
+        /// warning is considered an information piece in place of series for warning purposes.
+        /// It is used to warn rule API users about suspicious cases or partial response (if enabled).
+        string warning = 2;
+    }
+}
+
+message TargetDiscovery {
+    repeated ActiveTarget activeTargets = 1;
+    repeated DroppedTarget droppedTargets = 2;
+}
+
+enum TargetHealth {
+    DOWN = 0;
+    UP = 1;
+    HEALTH_UNKNOWN = 2;
+}
+
+message ActiveTarget {
+    ZLabelSet discoveredLabels = 1;
+    ZLabelSet labels = 2;
+    string scrapePool = 3;
+    string scrapeUrl = 4;
+    string globalUrl = 5;
+    string lastError = 6;
+    google.protobuf.Timestamp lastScrape = 7;
+    double lastScrapeDuration = 8;
+    TargetHealth health = 9;
+}
+
+message DroppedTarget {
+    ZLabelSet discoveredLabels = 1;
+}
