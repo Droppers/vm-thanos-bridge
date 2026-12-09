@@ -89,6 +89,15 @@ The StoreAPI is implemented on top of VictoriaMetrics' HTTP API:
 
 * Windows are aligned to the epoch, like Prometheus blocks. A window is built once
   `end + shipper.upload-delay` has passed, so moderately late samples are included.
+* Windows are read with VictoriaMetrics' native export (`/api/v1/export/native`): VictoriaMetrics
+  sends its storage blocks as they are on disk, without decompressing them or formatting samples as
+  JSON, and the bridge decodes them without parsing text. This takes much less CPU on both sides
+  than the JSON export. The native format is not formally documented: every block is validated, and
+  if a native export can't be decoded (or the endpoint is missing), the window is built again from
+  the JSON export, which is used from then on (`--shipper.export-format=json` uses it right away).
+* Both exports stream storage blocks, so a series arrives in several fragments, mostly right after
+  each other. The bridge joins them before encoding (`--shipper.coalesce-samples`); fragments that
+  arrive later are merged in the sort below. The block is the same either way.
 * Blocks are built in a streaming fashion with memory bounded by `shipper.run-buffer-mb`,
   independent of the number of series: chunks are written to disk as they arrive, and
   `(labels, chunk refs)` records are sorted in spill runs and k-way merged into the index.
@@ -245,6 +254,8 @@ vm-thanos-bridge run \
 | `--shipper.scan-bucket` | `true` | Scan the bucket on start so overlapping blocks are never uploaded |
 | `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
 | `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
+| `--shipper.export-format` | `native` | `native` (`/api/v1/export/native`; falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
+| `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding (`0` = 2Mi, about 64 MiB; negative = off). More helps when VictoriaMetrics has many CPUs: its export workers interleave fragments in 1 MiB batches each |
 | `--rules.url` | | vmalert URL for the Thanos Rules API (rules and alerts); disabled when empty |
 | `--targets.url` | `--vm.url` | URL serving `/api/v1/targets` for the Thanos Targets API (vmagent if it scrapes); disabled by default for vmselect; `none` disables it |
 | `--metadata.url` | `--vm.url` | URL serving `/api/v1/metadata` for the Thanos Metadata API; `none` disables it |
@@ -292,6 +303,7 @@ vm-thanos-bridge run \
 | `vmbridge_shipper_last_uploaded_window_end_timestamp_seconds` | End of the most recently uploaded window |
 | `vmbridge_shipper_phase_duration_seconds{phase}` | Duration of the ingest, write and upload phases |
 | `vmbridge_shipper_last_block_series`, `..._samples` | Size of the last uploaded block |
+| `vmbridge_shipper_native_export_fallbacks_total` | Windows built again with the JSON export because the native export could not be decoded |
 | `vmbridge_store_requests_total{method,result}` | StoreAPI requests |
 | `vmbridge_store_request_duration_seconds{method}` | StoreAPI latency |
 | `vmbridge_store_series_per_request`, `vmbridge_store_samples_per_request` | Series() result sizes |
@@ -357,13 +369,15 @@ request keeps its own sort buffer, sample limit and cancellation.
 ### Memory
 
 A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all series in memory. Window
-exports therefore use `reduce_mem_usage` (VictoriaMetrics streams storage blocks; fragments of a
-series are merged by the block builder) and are split by metric name on large instances. Series()
+exports therefore stream storage blocks (the native export, or `reduce_mem_usage` JSON exports;
+fragments of a series are joined by the block builder) and are split by metric name on large
+instances. Series()
 uses plain exports for exact metric-name selectors (fewer fragments) and `reduce_mem_usage` for
 broad selectors.
 
 Block building, bridge only, on a laptop with synthetic data of realistic label cardinality and
-`GOMEMLIMIT=400MiB`:
+`GOMEMLIMIT=400MiB`, measured with JSON exports before fragments were joined during the export
+(joining keeps up to `--shipper.coalesce-samples` samples, about 64 MiB by default):
 
 | Series | Samples per 2h window | Export | Build time | Bridge heap peak | Bridge max RSS | vmsingle peak during export |
 |---|---|---|---|---|---|---|
@@ -382,13 +396,18 @@ Tested with:
 |---|---|
 | VictoriaMetrics single-node, vmalert, vmagent | v1.157.0 |
 | VictoriaMetrics cluster (vmselect, vminsert, vmstorage; replication factor 1 and 2) | v1.157.0-cluster |
+| VictoriaMetrics native export format (decoded samples bit-identical to the JSON export) | v1.87.0, v1.93.0, v1.102.0, v1.110.0, v1.122.0, v1.157.0, v1.157.0-cluster |
 | Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.4, v0.42.5 |
 | Prometheus Operator configuration (`promconfig-sync`) | the `prometheus.yaml.gz` secret format of current releases |
 
-The bridge depends only on documented contracts, not on Thanos' or VictoriaMetrics' Go packages:
+The bridge depends on documented contracts, with one exception, and not on Thanos' or
+VictoriaMetrics' Go packages:
 
 * **VictoriaMetrics:** `/api/v1/export` (JSON lines; `null` for staleness markers;
-  `reduce_mem_usage`), `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`,
+  `reduce_mem_usage`), `/api/v1/export/native` (the exception: VictoriaMetrics' storage block format,
+  which it does not document and may change between releases; the decoding is ported from
+  VictoriaMetrics, checked in CI against several releases, and the shipper falls back to the JSON
+  export if it fails), `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`,
   `/api/v1/label/<name>/values`, `/api/v1/targets`, `/api/v1/metadata` and `/health`; for the
   cluster, the same below `/select/<tenant>/prometheus`, `deny_partial_response` and `isPartial`;
   vmalert's `/api/v1/rules`.
@@ -396,8 +415,8 @@ The bridge depends only on documented contracts, not on Thanos' or VictoriaMetri
   generated from Thanos v0.42.5's `.proto` files with protobuf-go; `make proto` regenerates them),
   the Prometheus TSDB block format with Thanos' `meta.json`, and the object storage layout read by
   Store Gateway and Compactor.
-* Go dependencies are limited to `prometheus/prometheus` (TSDB index and chunk writers, labels) and
-  `thanos-io/objstore`.
+* Go dependencies are limited to `prometheus/prometheus` (TSDB index and chunk writers, labels),
+  `thanos-io/objstore` and `klauspost/compress` (zstd, for native exports).
 
 Blocks are standard Thanos blocks: once uploaded, they stay readable whatever happens to the bridge.
 Bridge-built blocks pass `thanos tools bucket verify` and go through compaction and downsampling

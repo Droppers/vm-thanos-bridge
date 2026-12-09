@@ -182,6 +182,8 @@ func cmdRun(args []string) error {
 		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on start to never upload overlapping blocks")
 		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
 		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
+		coalesce       = fs.Int("shipper.coalesce-samples", 0, "samples kept to join a series' fragments before encoding (0 = default 2Mi, about 64MiB; negative = off); more helps when VictoriaMetrics has many CPUs")
+		exportFormat   = fs.String("shipper.export-format", "native", "export used to build blocks: native (/api/v1/export/native, VictoriaMetrics' storage blocks: about a third of the CPU of json on both sides; falls back to json if it can't be decoded) or json (/api/v1/export)")
 		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")
 		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url, or disabled if that is vmselect; \"none\" disables it), e.g. vmagent")
 		metadataURL    = fs.String("metadata.url", "", "URL serving /api/v1/metadata for the Thanos Metadata API (default --vm.url; \"none\" disables it)")
@@ -234,6 +236,10 @@ func cmdRun(args []string) error {
 			return fmt.Errorf("--shipper.max-catch-up (%s) + block duration + upload delay (incl. stagger) = %s must stay below --store.retention (%s)",
 				*maxCatchUp, need, *retention)
 		}
+		format, err := vm.ParseExportFormat(*exportFormat)
+		if err != nil {
+			return err
+		}
 		sh, err = shipper.New(log.With(logger, "component", "shipper"), vmc, bkt, shipper.Options{
 			BlockDuration:    *blockDuration,
 			UploadDelay:      *uploadDelay,
@@ -251,6 +257,8 @@ func cmdRun(args []string) error {
 			ScanBucket:       *scanBucket,
 			ExportShards:     *exportShards,
 			SeriesPerShard:   *seriesPerShard,
+			ExportFormat:     format,
+			CoalesceSamples:  *coalesce,
 		}, reg)
 		if err != nil {
 			return err
@@ -415,9 +423,22 @@ func cmdBuildBlock(args []string) error {
 	objFile := fs.String("objstore.config-file", "", "if set, upload the block")
 	keep := fs.Bool("keep", true, "keep the local block after upload")
 	heapProfile := fs.String("heap-profile", "", "write a heap profile at peak heap usage to this file")
+	cpuProfile := fs.String("cpu-profile", "", "write a CPU profile of the build (export, encoding, writing, upload) to this file")
 	shards := fs.Int("shards", 1, "split the export by metric name into N requests")
+	format := fs.String("format", "native", "export format: native or json")
+	coalesce := fs.Int("coalesce-samples", 0, "sample budget for joining a series' fragments before encoding (0 = default, negative = off)")
 	fs.Var(&extLabels, "label", "external label name=value (repeatable)")
 	_ = fs.Parse(args)
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			return err
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			return err
+		}
+		defer func() { pprof.StopCPUProfile(); f.Close() }()
+	}
 
 	logger := newLogger("info")
 	ext, err := parseLabels(extLabels)
@@ -466,10 +487,14 @@ func cmdBuildBlock(args []string) error {
 		}
 	}()
 
+	exportFormat, err := vm.ParseExportFormat(*format)
+	if err != nil {
+		return err
+	}
 	start := time.Now()
-	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext}, mint, maxt,
+	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext, CoalesceSamples: *coalesce}, mint, maxt,
 		func(ctx context.Context, fn func(*vm.Series) error) error {
-			return vmc.ExportWindowSharded(ctx, mint, maxt-1, *shards, fn)
+			return vmc.ExportWindowSharded(ctx, mint, maxt-1, *shards, exportFormat, fn)
 		})
 	close(stop)
 	if err != nil {
@@ -495,7 +520,7 @@ func cmdBuildBlock(args []string) error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"ulid": st.ULID.String(), "dir": st.Dir, "series": st.Series, "chunks": st.Chunks, "samples": st.Samples,
-		"runs": st.Runs, "fragmented": st.FragmentedSeries,
+		"runs": st.Runs, "fragmented": st.FragmentedSeries, "coalesced": st.Coalesced,
 		"ingest_seconds": st.IngestDuration.Seconds(), "write_seconds": st.WriteDuration.Seconds(), "total_seconds": time.Since(start).Seconds(),
 		"peak_heap_inuse_mib": peakHeap >> 20, "max_rss_mib": maxRSS >> 20,
 	})

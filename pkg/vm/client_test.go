@@ -127,7 +127,7 @@ func TestExportWindowShardedCoversEveryNameOnce(t *testing.T) {
 	c, _ := New(srv.URL, 0)
 	for _, shards := range []int{2, 3, 16} {
 		clear(seen)
-		err := c.ExportWindowSharded(context.Background(), 0, 2000, shards, func(s *Series) error {
+		err := c.ExportWindowSharded(context.Background(), 0, 2000, shards, FormatJSON, func(s *Series) error {
 			seen[s.Labels.Get("__name__")]++
 			return nil
 		})

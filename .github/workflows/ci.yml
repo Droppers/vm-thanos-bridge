@@ -63,6 +63,34 @@ jobs:
           echo "$PWD/${archive%.tar.gz}" >> "$GITHUB_PATH"
       - run: make smoke
 
+  native-format:
+    name: Native export format (VictoriaMetrics ${{ matrix.vm }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Older releases than the smoke test's, so a format change is noticed.
+        vm: [v1.87.0, v1.102.0, v1.122.0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Compare native and JSON exports
+        env:
+          VM_VERSION: ${{ matrix.vm }}
+        run: |
+          c=$(docker run -d -p 127.0.0.1:8428:8428 "victoriametrics/victoria-metrics:$VM_VERSION" -retentionPeriod=3d)
+          trap 'docker rm -f "$c" >/dev/null' EXIT
+          for i in $(seq 1 30); do curl -fs -o /dev/null http://127.0.0.1:8428/health && break; sleep 1; done
+          VMBRIDGE_TEST_VM_URL=http://127.0.0.1:8428 VMBRIDGE_TEST_IMPORT_URL=http://127.0.0.1:8428/api/v1/import \
+            VMBRIDGE_TEST_FLUSH_URL=http://127.0.0.1:8428/internal/force_flush \
+            go test -count=1 -run TestNativeMatchesJSONLive -v ./pkg/vm
+
   compaction:
     name: Compaction and downsampling
     if: github.event_name == 'workflow_dispatch' && inputs.compaction

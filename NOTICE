@@ -12,6 +12,10 @@ This product includes software developed at The Thanos Authors
   - pkg/shard reimplements the vertical query sharding hash of Thanos'
     storepb.ShardMatcher.
 
+pkg/vm/native.go ports the decoding of VictoriaMetrics' native export format (from lib/encoding,
+lib/decimal and lib/storage of https://github.com/VictoriaMetrics/VictoriaMetrics, Copyright
+VictoriaMetrics, Inc., licensed under the Apache License 2.0).
+
 It uses libraries from the Prometheus project (https://github.com/prometheus/prometheus)
 and thanos-io/objstore (https://github.com/thanos-io/objstore), both licensed under
 the Apache License 2.0.

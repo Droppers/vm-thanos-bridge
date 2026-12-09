@@ -96,10 +96,19 @@ func (c *Client) post(ctx context.Context, path string, form url.Values) (*http.
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("%s: unexpected status %s: %s", path, resp.Status, strings.TrimSpace(string(b)))
+		return nil, &StatusError{Path: path, Code: resp.StatusCode, msg: fmt.Sprintf("%s: unexpected status %s: %s", path, resp.Status, strings.TrimSpace(string(b)))}
 	}
 	return resp, nil
 }
+
+// StatusError is a non-2xx answer from VictoriaMetrics.
+type StatusError struct {
+	Path string
+	Code int
+	msg  string
+}
+
+func (e *StatusError) Error() string { return e.msg }
 
 // Healthy returns nil if VictoriaMetrics answers on /health.
 func (c *Client) Healthy(ctx context.Context) error {
@@ -219,15 +228,40 @@ func newScratch() labels.ScratchBuilder {
 	return sb
 }
 
+// ExportFormat selects the export endpoint used for window exports.
+type ExportFormat string
+
+const (
+	// FormatJSON: /api/v1/export with reduce_mem_usage=1 (JSON lines).
+	FormatJSON ExportFormat = "json"
+	// FormatNative: /api/v1/export/native (VictoriaMetrics' storage blocks as
+	// stored; much cheaper for both sides, but not a documented stable format).
+	FormatNative ExportFormat = "native"
+)
+
+// ParseExportFormat validates a format name.
+func ParseExportFormat(s string) (ExportFormat, error) {
+	switch f := ExportFormat(s); f {
+	case FormatJSON, FormatNative:
+		return f, nil
+	}
+	return "", fmt.Errorf("unknown export format %q (json or native)", s)
+}
+
 // ExportWindowSharded exports every series in [startMs, endMs] in `shards`
 // sequential requests, each covering the metric names whose hash falls into
 // that shard. VictoriaMetrics' memory during an export grows with the number
 // of series it has to resolve per request, so sharding bounds it. Shards are
-// disjoint (a series has exactly one name). Uses reduce_mem_usage, so series
-// may arrive in fragments.
-func (c *Client) ExportWindowSharded(ctx context.Context, startMs, endMs int64, shards int, fn func(*Series) error) error {
+// disjoint (a series has exactly one name). Both formats stream storage
+// blocks, so series may arrive in fragments, and samples outside the range can
+// be included.
+func (c *Client) ExportWindowSharded(ctx context.Context, startMs, endMs int64, shards int, format ExportFormat, fn func(*Series) error) error {
+	export := c.ExportFragments
+	if format == FormatNative {
+		export = c.ExportNative
+	}
 	if shards <= 1 {
-		return c.ExportFragments(ctx, []string{AllSeriesSelector}, startMs, endMs, fn)
+		return export(ctx, []string{AllSeriesSelector}, startMs, endMs, fn)
 	}
 	names, err := c.LabelValues(ctx, "__name__", nil, startMs, endMs, 0)
 	if err != nil {
@@ -248,7 +282,7 @@ func (c *Client) ExportWindowSharded(ctx context.Context, startMs, endMs int64, 
 		b.WriteString(`{__name__=~`)
 		writeQuoted(&b, strings.Join(g, "|"))
 		b.WriteByte('}')
-		if err := c.ExportFragments(ctx, []string{b.String()}, startMs, endMs, fn); err != nil {
+		if err := export(ctx, []string{b.String()}, startMs, endMs, fn); err != nil {
 			return err
 		}
 	}

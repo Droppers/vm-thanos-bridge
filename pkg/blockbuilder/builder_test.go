@@ -2,6 +2,8 @@ package blockbuilder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"math/rand"
@@ -39,7 +41,7 @@ func TestBuildRoundTrip(t *testing.T) {
 		ts   []int64
 		vs   []float64
 	}
-	var stream []exported
+	var groups [][]exported // shuffled as units: fragments in one group stay adjacent
 	for i := 0; i < nSeries; i++ {
 		lset := labels.FromStrings(
 			"__name__", fmt.Sprintf("metric_%d", i%37),
@@ -62,41 +64,87 @@ func TestBuildRoundTrip(t *testing.T) {
 				inWin = append(inWin, s)
 			}
 		}
-		// Split some series into two export lines (with overlap) to exercise duplicate merging.
-		if i%50 == 0 {
+		// Split some series into two export lines (with overlap) to exercise duplicate
+		// merging: half of them adjacent (like most fragments in a real export), half
+		// scattered.
+		switch {
+		case i%100 == 0:
 			half := len(ss) / 2
-			a, b := ss[:half+3], ss[half:]
-			stream = append(stream, toExported(lset, a), toExported(lset, b))
-		} else {
-			stream = append(stream, toExported(lset, ss))
+			groups = append(groups, []exported{toExported(lset, ss[:half+3]), toExported(lset, ss[half:])})
+		case i%100 == 50:
+			half := len(ss) / 2
+			groups = append(groups, []exported{toExported(lset, ss[:half+3])}, []exported{toExported(lset, ss[half:])})
+		default:
+			groups = append(groups, []exported{toExported(lset, ss)})
 		}
 		want[lset.String()] = inWin
 	}
-	rng.Shuffle(len(stream), func(i, j int) { stream[i], stream[j] = stream[j], stream[i] })
+	rng.Shuffle(len(groups), func(i, j int) { groups[i], groups[j] = groups[j], groups[i] })
+	var stream []exported
+	for _, g := range groups {
+		stream = append(stream, g...)
+	}
 
-	dir := t.TempDir()
-	ext := labels.FromStrings("prometheus_replica", "vm-0")
-	st, err := Build(context.Background(), log.NewNopLogger(), Options{Dir: dir, RunBufferBytes: 256 << 10, ExternalLabels: ext}, mint, maxt,
-		func(_ context.Context, fn func(*vm.Series) error) error {
-			for _, e := range stream {
-				if err := fn(&vm.Series{Labels: e.lset, Timestamps: e.ts, Values: e.vs}); err != nil {
-					return err
-				}
+	// Coalescing off, default (everything fits) and a small budget (some
+	// fragments are joined, the others merged in the sort): same block.
+	var ref string
+	for _, coalesce := range []int{-1, 0, 4000} {
+		t.Run(fmt.Sprintf("coalesce=%d", coalesce), func(t *testing.T) {
+			dir := t.TempDir()
+			ext := labels.FromStrings("prometheus_replica", "vm-0")
+			st, err := Build(context.Background(), log.NewNopLogger(), Options{Dir: dir, RunBufferBytes: 256 << 10, ExternalLabels: ext, CoalesceSamples: coalesce}, mint, maxt,
+				func(_ context.Context, fn func(*vm.Series) error) error {
+					for _, e := range stream {
+						if err := fn(&vm.Series{Labels: e.lset, Timestamps: e.ts, Values: e.vs}); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
+			if st.Runs < 3 {
+				t.Fatalf("expected several spill runs, got %d", st.Runs)
+			}
+			if st.Series != nSeries {
+				t.Fatalf("series: got %d want %d", st.Series, nSeries)
+			}
+			switch {
+			case st.FragmentedSeries+st.Coalesced != nSeries/50:
+				t.Fatalf("fragmented %d + coalesced %d, want %d", st.FragmentedSeries, st.Coalesced, nSeries/50)
+			case coalesce < 0 && st.Coalesced != 0, coalesce == 0 && st.FragmentedSeries != 0,
+				coalesce > 0 && (st.Coalesced == 0 || st.FragmentedSeries == 0):
+				t.Fatalf("coalesce=%d: fragmented %d, coalesced %d", coalesce, st.FragmentedSeries, st.Coalesced)
+			}
+			checkBlock(t, st, want, nSeries, mint, maxt)
+			if sum := blockFilesSum(t, st.Dir); ref == "" {
+				ref = sum
+			} else if sum != ref {
+				t.Fatalf("index/chunks differ from the build without coalescing")
+			}
 		})
-	if err != nil {
-		t.Fatal(err)
 	}
-	if st.Runs < 3 {
-		t.Fatalf("expected several spill runs, got %d", st.Runs)
+}
+
+// blockFilesSum hashes the index and chunk files (meta.json has the ULID).
+func blockFilesSum(t *testing.T, dir string) string {
+	t.Helper()
+	h := sha256.New()
+	files, _ := filepath.Glob(filepath.Join(dir, "chunks", "*"))
+	for _, f := range append([]string{filepath.Join(dir, "index")}, files...) {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(h, "%s %d\n", filepath.Base(f), len(b))
+		h.Write(b)
 	}
-	if st.Series != nSeries {
-		t.Fatalf("series: got %d want %d", st.Series, nSeries)
-	}
-	if st.FragmentedSeries != nSeries/50 {
-		t.Fatalf("fragmented: got %d want %d", st.FragmentedSeries, nSeries/50)
-	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func checkBlock(t *testing.T, st *Stats, want map[string][]sample, nSeries int, mint, maxt int64) {
+	t.Helper()
 
 	// meta.json as Thanos reads it (the real Thanos verifier/compactor runs in tools/backfill-compaction-test.sh).
 	mf, err := os.Open(filepath.Join(st.Dir, MetaFilename))
@@ -109,7 +157,7 @@ func TestBuildRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if meta.Thanos.Labels["prometheus_replica"] != "vm-0" || meta.Compaction.Level != 1 || meta.MinTime != mint || meta.MaxTime != maxt ||
-		meta.Stats.NumSeries != nSeries || len(meta.Thanos.SegmentFiles) == 0 || meta.Thanos.Source != SourceVMBridge {
+		meta.Stats.NumSeries != uint64(nSeries) || len(meta.Thanos.SegmentFiles) == 0 || meta.Thanos.Source != SourceVMBridge {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 

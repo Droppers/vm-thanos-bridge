@@ -10,6 +10,7 @@
 package blockbuilder
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -50,6 +51,9 @@ type Options struct {
 	ExternalLabels labels.Labels
 	// Source is written to meta.json (defaults to SourceVMBridge).
 	Source string
+	// CoalesceSamples is the sample budget for joining a series' fragments
+	// before encoding (0 = DefaultCoalesceSamples, negative = off).
+	CoalesceSamples int
 }
 
 // ExportFunc streams all series of the window into fn.
@@ -64,9 +68,11 @@ type Stats struct {
 	Chunks           uint64
 	Samples          uint64
 	Runs             int
-	// FragmentedSeries counts series that arrived in more than one piece
-	// (normal with reduce_mem_usage exports) and were merged.
+	// FragmentedSeries counts fragments of series (VictoriaMetrics exports
+	// storage blocks) that were merged in the external sort, Coalesced those
+	// joined before encoding.
 	FragmentedSeries int
+	Coalesced        int
 	IngestDuration   time.Duration
 	WriteDuration    time.Duration
 }
@@ -97,13 +103,27 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 	t0 := time.Now()
 	sorter := extsort.New(runDir, opts.RunBufferBytes, true)
 	sorter.ChunkWindow = maxt - mint // chunks are cut exactly like the StoreAPI cuts them for this window
+	add := func(lbls labels.Labels, ts []int64, vs []float64) error {
+		return sorter.Add(extsort.Record{Labels: lbls, Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, sorter.ChunkWindow)})
+	}
+	var co *coalescer
+	if opts.CoalesceSamples >= 0 {
+		co = newCoalescer(cmp.Or(opts.CoalesceSamples, DefaultCoalesceSamples), add)
+	}
 	err := export(ctx, func(s *vm.Series) error {
 		ts, vs := clip(s.Timestamps, s.Values, mint, maxt)
 		if len(ts) == 0 {
 			return nil
 		}
-		return sorter.Add(extsort.Record{Labels: s.Labels, Chunks: xorchunk.Encode(nil, ts, vs, xorchunk.MaxSamplesPerChunk)})
+		if co != nil {
+			return co.add(s.Labels, ts, vs)
+		}
+		return add(s.Labels, ts, vs)
 	})
+	if err == nil && co != nil {
+		err = co.flush()
+		st.Coalesced = co.Joined
+	}
 	if err != nil {
 		return nil, fmt.Errorf("export window: %w", err)
 	}
@@ -142,7 +162,7 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 	st.Dir = final
 	st.WriteDuration = time.Since(t1)
 	level.Info(logger).Log("msg", "built block", "ulid", id, "mint", time.UnixMilli(mint).UTC(), "maxt", time.UnixMilli(maxt).UTC(),
-		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "runs", st.Runs, "fragmented", st.FragmentedSeries,
+		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "runs", st.Runs, "fragmented", st.FragmentedSeries, "coalesced", st.Coalesced,
 		"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 	return st, nil
 }

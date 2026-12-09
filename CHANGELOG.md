@@ -20,12 +20,15 @@ First public release.
   storage. State survives restarts, the bucket is scanned so overlapping blocks are never uploaded,
   failures back off, replicas can build at staggered times, and windows are handed off to Store
   Gateway with a grace period. Chunks are cut per block window, so during the hand-off the bridge
-  and Store Gateway return byte-identical chunks.
+  and Store Gateway return byte-identical chunks. Windows are read with VictoriaMetrics' native
+  export (`--shipper.export-format`; falls back to the JSON export if it can't be decoded), and the
+  fragments of a series are joined before encoding (`--shipper.coalesce-samples`).
 - `run`: Thanos Rules (rules and alerts from vmalert), Targets (vmsingle or vmagent) and Metadata
   (vmsingle) APIs, like the Thanos sidecar proxies them from Prometheus.
 - `promconfig-sync`: keeps a VictoriaMetrics scrape configuration in sync with the Prometheus
   Operator's generated configuration.
-- `build-block`: builds (and optionally uploads) the block of one window.
+- `build-block`: builds (and optionally uploads) the block of one window (`-format`,
+  `-coalesce-samples`, `-cpu-profile` and `-heap-profile` for comparisons).
 - `verify`: continuous correctness checks, a differential fuzzer (bridge vs Store Gateway on the same
   windows; differences are rechecked to tell transient from persistent ones, `--replay` reruns
   reported cases) and query checks (Thanos Query vs Query Frontend, and vs a reference stack).

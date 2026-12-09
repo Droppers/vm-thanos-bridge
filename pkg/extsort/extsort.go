@@ -465,6 +465,14 @@ func MergeChunksWindow(chks []xorchunk.Chunk, windowMs int64) ([]xorchunk.Chunk,
 			return nil, err
 		}
 	}
+	ts, vs = SortSamples(ts, vs)
+	return xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, windowMs), nil
+}
+
+// SortSamples sorts samples by timestamp and resolves samples with the same
+// timestamp with xorchunk.Resolve (independent of their order). It reuses ts
+// and vs.
+func SortSamples(ts []int64, vs []float64) ([]int64, []float64) {
 	type sample struct {
 		t int64
 		v float64
@@ -485,13 +493,23 @@ func MergeChunksWindow(chks []xorchunk.Chunk, windowMs int64) ([]xorchunk.Chunk,
 	ts, vs = ts[:0], vs[:0]
 	for _, x := range ss {
 		if n := len(ts); n > 0 && ts[n-1] == x.t {
-			vs[n-1] = xorchunk.Resolve(vs[n-1], x.v) // independent of the fragments' order
+			vs[n-1] = xorchunk.Resolve(vs[n-1], x.v)
 			continue
 		}
 		ts = append(ts, x.t)
 		vs = append(vs, x.v)
 	}
-	return xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, windowMs), nil
+	return ts, vs
+}
+
+// SortedUnique reports whether ts is strictly increasing.
+func SortedUnique(ts []int64) bool {
+	for i := 1; i < len(ts); i++ {
+		if ts[i] <= ts[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------

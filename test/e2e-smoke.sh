@@ -89,6 +89,10 @@ flush_ready() {
 }
 wait_for 'synthetic data visible in VictoriaMetrics' flush_ready
 
+# The native export decodes to exactly what the JSON export returns.
+VMBRIDGE_TEST_VM_URL="$vm_url" VMBRIDGE_TEST_IMPORT_URL="$import_url" VMBRIDGE_TEST_FLUSH_URL="$flush_url" \
+  go test -count=1 -run TestNativeMatchesJSONLive -v ./pkg/vm | grep -E '^(--- |ok|FAIL)|native_test'
+
 ports=$(python3 - <<'PY'
 import socket
 from contextlib import ExitStack

@@ -16,6 +16,7 @@
 package shipper
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-kit/log"
@@ -62,7 +64,13 @@ type Options struct {
 	// VictoriaMetrics' memory. 0 = auto (about SeriesPerShard series each).
 	ExportShards   int
 	SeriesPerShard int
-	Now            func() time.Time // for tests
+	// CoalesceSamples: see blockbuilder.Options.
+	CoalesceSamples int
+	// ExportFormat for window exports (default native). If a native export
+	// can't be decoded, the window is built again with JSON, and JSON is used
+	// from then on.
+	ExportFormat vm.ExportFormat
+	Now          func() time.Time // for tests
 }
 
 const (
@@ -144,15 +152,18 @@ type Shipper struct {
 	bucketFailures int
 	bucketRetryAt  int64
 
-	windows      *prometheus.CounterVec
-	lastWindow   prometheus.Gauge
-	lastSuccess  prometheus.Gauge
-	pending      prometheus.Gauge
-	oldestAge    prometheus.Gauge
-	storeStart   prometheus.Gauge
-	phase        *prometheus.HistogramVec
-	blockSeries  prometheus.Gauge
-	blockSamples prometheus.Gauge
+	windows *prometheus.CounterVec
+	// nativeFailed: a native export could not be decoded; JSON is used since.
+	nativeFailed    atomic.Bool
+	nativeFallbacks prometheus.Counter
+	lastWindow      prometheus.Gauge
+	lastSuccess     prometheus.Gauge
+	pending         prometheus.Gauge
+	oldestAge       prometheus.Gauge
+	storeStart      prometheus.Gauge
+	phase           *prometheus.HistogramVec
+	blockSeries     prometheus.Gauge
+	blockSamples    prometheus.Gauge
 }
 
 // New creates a shipper and loads its state file.
@@ -178,6 +189,10 @@ func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg
 	f := promauto.With(reg)
 	s := &Shipper{
 		logger: logger, vm: c, bkt: bkt, opts: opts, attempts: map[int64]*attempt{},
+		nativeFallbacks: f.NewCounter(prometheus.CounterOpts{
+			Name: "vmbridge_shipper_native_export_fallbacks_total",
+			Help: "Windows built again with the JSON export because the native export could not be decoded (JSON is used from then on).",
+		}),
 		windows: f.NewCounterVec(prometheus.CounterOpts{
 			Name: "vmbridge_shipper_windows_total",
 			Help: "Processed windows by result (uploaded, empty, covered, failed, abandoned, recovered).",
@@ -829,13 +844,25 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 	// 3. Build (unless a block from a failed attempt is kept), persist the ULID, upload.
 	if a.block == nil {
 		shards := s.shards(ctx)
-		st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{
-			Dir:            s.opts.Dir,
-			RunBufferBytes: s.opts.RunBufferBytes,
-			ExternalLabels: s.opts.ExternalLabels,
-		}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
-			return s.vm.ExportWindowSharded(ctx, mint, maxt-1, shards, fn)
-		})
+		format := s.exportFormat()
+		build := func(format vm.ExportFormat) (*blockbuilder.Stats, error) {
+			return blockbuilder.Build(ctx, logger, blockbuilder.Options{
+				Dir:             s.opts.Dir,
+				RunBufferBytes:  s.opts.RunBufferBytes,
+				ExternalLabels:  s.opts.ExternalLabels,
+				CoalesceSamples: s.opts.CoalesceSamples,
+			}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
+				return s.vm.ExportWindowSharded(ctx, mint, maxt-1, shards, format, fn)
+			})
+		}
+		st, err := build(format)
+		if format == vm.FormatNative && errors.Is(err, vm.ErrNativeFormat) {
+			level.Warn(logger).Log("msg", "native export unusable, using the JSON export from now on", "err", err)
+			s.nativeFailed.Store(true)
+			s.nativeFallbacks.Inc()
+			format = vm.FormatJSON
+			st, err = build(format)
+		}
 		if errors.Is(err, blockbuilder.ErrEmpty) {
 			level.Info(logger).Log("msg", "window has no samples")
 			if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusEmpty} }); err != nil {
@@ -850,7 +877,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
 		s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
 		level.Info(logger).Log("msg", "built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "export_shards", shards,
-			"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
+			"export_format", format, "fragments_coalesced", st.Coalesced, "fragments_merged", st.FragmentedSeries, "ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 		s.mu.Lock()
 		a.block = st
 		s.mu.Unlock()
@@ -899,6 +926,15 @@ func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int6
 	s.blockSeries.Set(float64(st.Series))
 	s.blockSamples.Set(float64(st.Samples))
 	return nil
+}
+
+// exportFormat is the configured format, or JSON after a native export failed.
+func (s *Shipper) exportFormat() vm.ExportFormat {
+	f := cmp.Or(s.opts.ExportFormat, vm.FormatNative)
+	if f == vm.FormatNative && s.nativeFailed.Load() {
+		return vm.FormatJSON
+	}
+	return f
 }
 
 // shards decides how many metric-name shards to export a window in.

@@ -37,8 +37,17 @@ const hour = int64(time.Hour / time.Millisecond)
 func fakeVM(t *testing.T) (*vm.Client, *atomic.Int64) {
 	t.Helper()
 	var exports atomic.Int64
+	return fakeVMWith(t, &exports, nil), &exports
+}
+
+// fakeVMWith serves JSON exports of one series; extra can take over requests.
+func fakeVMWith(t *testing.T, exports *atomic.Int64, extra func(http.ResponseWriter, *http.Request) bool) *vm.Client {
+	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
+		if extra != nil && extra(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/series/count":
 			_, _ = io.WriteString(w, `{"status":"success","data":[10]}`)
@@ -65,7 +74,7 @@ func fakeVM(t *testing.T) (*vm.Client, *atomic.Int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c, &exports
+	return c
 }
 
 // faultyBucket injects failures.
@@ -207,6 +216,34 @@ func TestShipsEachClosedWindowOnce(t *testing.T) {
 	assertOneBlockPerWindow(t, bkt, 3)
 	if exports.Load() != 3 {
 		t.Fatalf("want 3 window exports, got %d", exports.Load())
+	}
+}
+
+func TestNativeExportFallsBackToJSON(t *testing.T) {
+	// The fake VictoriaMetrics has no native export (404): the first window is
+	// built again with JSON right away, and JSON is used from then on.
+	for _, body := range []string{"", "not a native export"} {
+		bkt := objstore.NewInMemBucket()
+		var native atomic.Int64
+		s, exports := newShipper(t, t.TempDir(), bkt, &clock{t0}, func(o *Options) { o.ExportFormat = vm.FormatNative })
+		if body != "" { // a 200 with something else instead
+			s.vm = fakeVMWith(t, exports, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/api/v1/export/native" {
+					return false
+				}
+				native.Add(1)
+				_, _ = io.WriteString(w, body)
+				return true
+			})
+		}
+		prepare(t, s)
+		if err := s.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		assertOneBlockPerWindow(t, bkt, 3)
+		if n := testutil.ToFloat64(s.nativeFallbacks); n != 1 || exports.Load() != 3 || native.Load() > 1 {
+			t.Fatalf("body %q: %v fallbacks, %d JSON exports, %d native exports", body, n, exports.Load(), native.Load())
+		}
 	}
 }
 
