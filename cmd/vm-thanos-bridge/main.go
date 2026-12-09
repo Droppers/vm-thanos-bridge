@@ -31,6 +31,7 @@ import (
 	"github.com/thanos-io/objstore"
 	"github.com/thanos-io/objstore/client"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
@@ -41,6 +42,7 @@ import (
 	"github.com/Droppers/vm-thanos-bridge/pkg/sidecarapi"
 	"github.com/Droppers/vm-thanos-bridge/pkg/store"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
+	"github.com/Droppers/vm-thanos-bridge/pkg/tlsconfig"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
 )
 
@@ -157,6 +159,10 @@ func cmdRun(args []string) error {
 		vmURL          = fs.String("vm.url", "http://localhost:8428", "VictoriaMetrics URL: single-node, or vmselect with tenant, e.g. http://vmselect:8481/select/0/prometheus")
 		vmTimeout      = fs.Duration("vm.timeout", 30*time.Minute, "HTTP timeout for VictoriaMetrics requests (window exports can be long)")
 		grpcAddr       = fs.String("grpc.address", ":10901", "StoreAPI/InfoAPI listen address")
+		grpcTLSCert    = fs.String("grpc.tls-cert", "", "TLS certificate for the gRPC server (PEM; empty = plaintext gRPC); reloaded when the file changes")
+		grpcTLSKey     = fs.String("grpc.tls-key", "", "TLS key for the gRPC server (PEM)")
+		grpcTLSCA      = fs.String("grpc.tls-client-ca", "", "CA to verify client certificates against (PEM): enables mutual TLS, clients without a valid certificate are rejected")
+		grpcTLSMin     = fs.String("grpc.tls-min-version", "1.3", "minimum TLS version of the gRPC server: 1.0, 1.1, 1.2 or 1.3")
 		httpAddr       = fs.String("http.address", ":10902", "metrics/health listen address")
 		enablePprof    = fs.Bool("http.enable-pprof", false, "serve /debug/pprof on the HTTP address (unauthenticated)")
 		objFile        = fs.String("objstore.config-file", "", "Thanos objstore config file (empty disables shipping)")
@@ -183,6 +189,7 @@ func cmdRun(args []string) error {
 		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
 		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
 		coalesce       = fs.Int("shipper.coalesce-samples", 0, "samples kept to join a series' fragments before encoding (0 = default 2Mi, about 64MiB; negative = off); more helps when VictoriaMetrics has many CPUs")
+		shutdownUpload = fs.Duration("shipper.shutdown-upload-timeout", 5*time.Minute, "on shutdown, let an upload in progress finish for up to this long (0 = abort it; a second signal aborts right away); set the pod's terminationGracePeriodSeconds above it")
 		exportFormat   = fs.String("shipper.export-format", "native", "export used to build blocks: native (/api/v1/export/native, VictoriaMetrics' storage blocks: about a third of the CPU of json on both sides; falls back to json if it can't be decoded) or json (/api/v1/export)")
 		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")
 		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url, or disabled if that is vmselect; \"none\" disables it), e.g. vmagent")
@@ -259,6 +266,8 @@ func cmdRun(args []string) error {
 			SeriesPerShard:   *seriesPerShard,
 			ExportFormat:     format,
 			CoalesceSamples:  *coalesce,
+
+			ShutdownUploadTimeout: *shutdownUpload,
 		}, reg)
 		if err != nil {
 			return err
@@ -269,6 +278,12 @@ func cmdRun(args []string) error {
 	}
 	st := store.New(vmc, storeOpts, log.With(logger, "component", "store"), reg)
 
+	tlsOpts := tlsconfig.ServerOptions{CertFile: *grpcTLSCert, KeyFile: *grpcTLSKey, ClientCAFile: *grpcTLSCA, MinVersion: *grpcTLSMin}
+	tlsCfg, err := tlsconfig.Server(tlsOpts)
+	if err != nil {
+		return fmt.Errorf("gRPC TLS: %w", err)
+	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
 	errc := make(chan error, 3)
@@ -278,11 +293,15 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := grpc.NewServer(
-		grpc.MaxSendMsgSize(1<<31-1),
-		grpc.MaxRecvMsgSize(16<<20),
+	grpcOpts := []grpc.ServerOption{
+		grpc.MaxSendMsgSize(1<<31 - 1),
+		grpc.MaxRecvMsgSize(16 << 20),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 10 * time.Second, PermitWithoutStream: true}),
-	)
+	}
+	if tlsCfg != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(tlsCfg)))
+	}
+	srv := grpc.NewServer(grpcOpts...)
 	thanospb.RegisterStoreServer(srv, st)
 	orDefault := func(u string) string {
 		switch u {
@@ -306,7 +325,15 @@ func cmdRun(args []string) error {
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	healthpb.RegisterHealthServer(srv, hs)
 	go func() { errc <- srv.Serve(lis) }()
-	level.Info(logger).Log("msg", "StoreAPI listening", "version", version, "addr", *grpcAddr, "external_labels", ext.String(), "extra_upload_delay", extraDelay)
+	grpcSecurity := "plaintext"
+	switch {
+	case tlsCfg != nil && tlsOpts.ClientCAFile != "":
+		grpcSecurity = "mutual TLS"
+	case tlsCfg != nil:
+		grpcSecurity = "TLS"
+	}
+	level.Info(logger).Log("msg", "StoreAPI listening", "version", version, "addr", *grpcAddr, "security", grpcSecurity,
+		"external_labels", ext.String(), "extra_upload_delay", extraDelay)
 
 	// HTTP.
 	mux := http.NewServeMux()
@@ -331,8 +358,16 @@ func cmdRun(args []string) error {
 	hsrv := &http.Server{Addr: *httpAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { errc <- hsrv.ListenAndServe() }()
 
+	shipperDone := make(chan struct{})
 	if sh != nil {
-		go func() { errc <- sh.Run(ctx) }()
+		go func() {
+			defer close(shipperDone)
+			if err := sh.Run(ctx); err != nil {
+				errc <- err
+			}
+		}()
+	} else {
+		close(shipperDone)
 	}
 
 	select {
@@ -342,7 +377,17 @@ func cmdRun(args []string) error {
 			level.Error(logger).Log("msg", "component failed", "err", err)
 		}
 	}
+	// Also restores the default signal handling: a second signal stops the
+	// process right away.
 	cancel()
+	// Let the shipper finish an upload in progress (bounded by
+	// --shipper.shutdown-upload-timeout) while the StoreAPI keeps serving.
+	select {
+	case <-shipperDone:
+	case <-time.After(time.Second):
+		level.Info(logger).Log("msg", "waiting for the shipper to stop (a second signal stops right away)")
+		<-shipperDone
+	}
 	srv.GracefulStop()
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
@@ -505,7 +550,7 @@ func cmdBuildBlock(args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := blockbuilder.Upload(ctx, logger, bkt, st.Dir); err != nil {
+		if _, err := blockbuilder.Upload(ctx, logger, bkt, st.Dir); err != nil {
 			return err
 		}
 		if !*keep {

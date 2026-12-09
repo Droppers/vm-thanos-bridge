@@ -18,6 +18,9 @@ spec:
         app.kubernetes.io/name: vm
     spec:
       serviceAccountName: vm
+      # A little above the bridge's --shipper.shutdown-upload-timeout (5m), so a restart lets a
+      # block upload in progress finish. Pods without an upload in progress stop right away.
+      terminationGracePeriodSeconds: 330
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

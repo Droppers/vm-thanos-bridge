@@ -2,10 +2,12 @@
 # Verify the same samples through the live bridge and through Thanos Store Gateway.
 # VM_MODE=single (default) runs VictoriaMetrics single-node; VM_MODE=cluster runs vmstorage x2,
 # vminsert and vmselect, and points the bridge at vmselect.
+# GRPC_TLS=1 serves the bridge's gRPC with mutual TLS; Thanos Query connects with a client certificate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${VM_MODE:-single}
+grpc_tls=${GRPC_TLS:-}
 vm_version=${VM_VERSION:-v1.157.0}
 work=$(mktemp -d "${TMPDIR:-/tmp}/vmbridge-smoke.XXXXXXXX")
 containers=()
@@ -108,8 +110,15 @@ read -r bridge_grpc bridge_http gateway_grpc live_http bucket_http <<< "$ports"
 
 mkdir "$work/bucket"
 printf 'type: FILESYSTEM\nconfig:\n  directory: "%s/bucket"\n' "$work" > "$work/bucket.yaml"
+bridge_tls=() query_tls=()
+if [[ -n "$grpc_tls" ]]; then
+  go run ./hack/gencerts -dir "$work/tls"
+  bridge_tls=(--grpc.tls-cert="$work/tls/server.crt" --grpc.tls-key="$work/tls/server.key" --grpc.tls-client-ca="$work/tls/ca.crt")
+  query_tls=(--grpc-client-tls-secure --grpc-client-tls-ca="$work/tls/ca.crt"
+    --grpc-client-tls-cert="$work/tls/client.crt" --grpc-client-tls-key="$work/tls/client.key")
+fi
 bin/vm-thanos-bridge run --vm.url="$vm_url" --label=cluster=ci \
-  --grpc.address="127.0.0.1:$bridge_grpc" --http.address="127.0.0.1:$bridge_http" \
+  --grpc.address="127.0.0.1:$bridge_grpc" --http.address="127.0.0.1:$bridge_http" ${bridge_tls[@]+"${bridge_tls[@]}"} \
   --shipper.dir="$work/shipper" --shipper.initial-backfill=4h --shipper.upload-delay=0s \
   --shipper.interval=1s --objstore.config-file="$work/bucket.yaml" >"$work/bridge.log" 2>&1 &
 pids+=("$!")
@@ -127,13 +136,15 @@ check_query() {
 }
 query_store() {
   local name=$1 http_port=$2 grpc_port=$3
+  shift 3
   thanos query --http-address="127.0.0.1:$http_port" --grpc-address=127.0.0.1:0 \
-    --endpoint="127.0.0.1:$grpc_port" >"$work/$name.log" 2>&1 &
+    --endpoint="127.0.0.1:$grpc_port" "$@" >"$work/$name.log" 2>&1 &
   pids+=("$!")
   wait_for "$name returned both series with complete samples" check_query "$http_port"
   echo "$name: verified both series"
 }
-query_store 'live-query' "$live_http" "$bridge_grpc"
+if [[ -n "$grpc_tls" ]]; then echo 'bridge gRPC: mutual TLS'; fi
+query_store 'live-query' "$live_http" "$bridge_grpc" ${query_tls[@]+"${query_tls[@]}"}
 
 check_block() {
   local file

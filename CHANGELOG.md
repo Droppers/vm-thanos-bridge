@@ -38,3 +38,11 @@ First public release.
   responses are errors (no incomplete label/series answers or blocks when vmstorage nodes are
   unavailable), readiness uses vmselect's `/health`, and the Targets API is disabled by default for
   vmselect URLs. The smoke test runs against single-node and cluster.
+- `run`: TLS and mutual TLS for the gRPC server (`--grpc.tls-cert`, `--grpc.tls-key`,
+  `--grpc.tls-client-ca`, `--grpc.tls-min-version`, default TLS 1.3). Certificates and the client CA
+  are reloaded when their files change. The cluster smoke test runs with mutual TLS.
+- `run`: interrupted uploads resume instead of rebuilding the window. A built block is kept in
+  `--shipper.dir` across restarts and uploaded with the same ULID; files an earlier attempt stored
+  completely are skipped (`vmbridge_shipper_upload_resumed_bytes_total`). On shutdown, an upload in
+  progress may finish first (`--shipper.shutdown-upload-timeout`, default 5m; a second signal stops
+  right away).

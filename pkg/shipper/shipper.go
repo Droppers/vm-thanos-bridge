@@ -5,8 +5,9 @@
 // Guarantees it aims for (see shipper_test.go):
 //   - at most one block per window and replica: the block ULID is persisted
 //     before the upload, failed uploads are retried with the same block (same
-//     ULID), and an in-flight block is always resolved against the bucket
-//     before a window is built again;
+//     ULID, also after a restart, resuming with the files not yet stored), and
+//     an in-flight block is always resolved against the bucket before a window
+//     is built again;
 //   - never skip a window silently (windows that can no longer be shipped are
 //     recorded as abandoned and counted);
 //   - the StoreAPI keeps serving a window until it has been in the bucket for a
@@ -70,7 +71,12 @@ type Options struct {
 	// can't be decoded, the window is built again with JSON, and JSON is used
 	// from then on.
 	ExportFormat vm.ExportFormat
-	Now          func() time.Time // for tests
+	// ShutdownUploadTimeout lets an upload that is in progress when Run's
+	// context is cancelled continue for up to this long, so a shutdown doesn't
+	// throw away a nearly uploaded block (0 = abort it right away). Builds in
+	// progress are always aborted.
+	ShutdownUploadTimeout time.Duration
+	Now                   func() time.Time // for tests
 }
 
 const (
@@ -164,6 +170,7 @@ type Shipper struct {
 	phase           *prometheus.HistogramVec
 	blockSeries     prometheus.Gauge
 	blockSamples    prometheus.Gauge
+	resumedBytes    prometheus.Counter
 }
 
 // New creates a shipper and loads its state file.
@@ -224,6 +231,10 @@ func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg
 		}),
 		blockSamples: f.NewGauge(prometheus.GaugeOpts{
 			Name: "vmbridge_shipper_last_block_samples", Help: "Samples in the last uploaded block.",
+		}),
+		resumedBytes: f.NewCounter(prometheus.CounterOpts{
+			Name: "vmbridge_shipper_upload_resumed_bytes_total",
+			Help: "Bytes of block files not uploaded again because an interrupted earlier attempt of the same block had stored them.",
 		}),
 	}
 	if err := s.loadState(); err != nil {
@@ -336,10 +347,12 @@ func floorTo(ms, step int64) int64 {
 	return q * step
 }
 
-// Prepare runs the start-up steps: local cleanup, in-flight reconciliation and
-// the bucket scan. Run calls it; it is exported for tests.
+// Prepare runs the start-up steps: adopting blocks whose upload was
+// interrupted, local cleanup, in-flight reconciliation and the bucket scan. Run
+// calls it; it is exported for tests.
 func (s *Shipper) Prepare(ctx context.Context) error {
-	if err := blockbuilder.CleanupWorkDirs(s.opts.Dir); err != nil {
+	keep := s.adoptKeptBlocks()
+	if err := blockbuilder.CleanupWorkDirs(s.opts.Dir, func(name string) bool { return keep[name] }); err != nil {
 		level.Warn(s.logger).Log("msg", "cleanup of old build dirs failed", "err", err)
 	}
 	if err := s.reconcileInflight(ctx); err != nil {
@@ -381,6 +394,71 @@ func (s *Shipper) Run(ctx context.Context) error {
 	}
 }
 
+// adoptKeptBlocks finds the local blocks of in-flight uploads that survived a
+// restart, so that their upload resumes (same ULID) instead of the window
+// being rebuilt from VictoriaMetrics. A block is only adopted if it is
+// complete and matches the current window and external labels; otherwise the
+// window is rebuilt as before. It returns the block dir names to keep.
+func (s *Shipper) adoptKeptBlocks() map[string]bool {
+	type candidate struct {
+		mint int64
+		id   string
+	}
+	keep := map[string]bool{}
+	var cands []candidate
+	s.mu.Lock()
+	for k, id := range s.st.Inflight {
+		mint, err := strconv.ParseInt(k, 10, 64)
+		if err != nil {
+			continue
+		}
+		if _, done := s.st.Windows[k]; done {
+			continue
+		}
+		if a := s.attempts[mint]; a != nil && a.block != nil && a.block.ULID.String() == id {
+			keep[id] = true // adopted by an earlier Prepare call
+			continue
+		}
+		cands = append(cands, candidate{mint, id})
+	}
+	s.mu.Unlock()
+
+	for _, c := range cands {
+		logger := log.With(s.logger, "window", time.UnixMilli(c.mint).UTC().Format(time.RFC3339), "ulid", c.id)
+		st, m, err := blockbuilder.LoadBlock(filepath.Join(s.opts.Dir, c.id))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				level.Warn(logger).Log("msg", "local block of an interrupted upload is unusable; the window is built again", "err", err)
+			}
+			continue
+		}
+		if m.MinTime != c.mint || m.MaxTime != c.mint+s.dur() || !labels.Equal(labels.FromMap(m.Thanos.Labels), s.opts.ExternalLabels) {
+			level.Info(logger).Log("msg", "local block of an interrupted upload doesn't match the current window or external labels; the window is built again")
+			continue
+		}
+		s.mu.Lock()
+		a := s.attempts[c.mint]
+		if a == nil {
+			a = &attempt{}
+			s.attempts[c.mint] = a
+		}
+		a.block = st
+		s.mu.Unlock()
+		keep[c.id] = true
+		level.Info(logger).Log("msg", "resuming the upload of a block kept across a restart", "series", st.Series, "samples", st.Samples)
+	}
+	return keep
+}
+
+// hasKeptBlock reports whether the block with this ULID is kept locally for
+// the window, so its upload can resume.
+func (s *Shipper) hasKeptBlock(mint int64, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.attempts[mint]
+	return a != nil && a.block != nil && a.block.ULID.String() == id
+}
+
 // reconcileInflight resolves all persisted in-flight uploads (start-up).
 func (s *Shipper) reconcileInflight(ctx context.Context) error {
 	s.mu.Lock()
@@ -399,8 +477,10 @@ func (s *Shipper) reconcileInflight(ctx context.Context) error {
 }
 
 // reconcileOne resolves an in-flight upload: a block whose meta.json exists is
-// complete (the window is marked uploaded); anything else is a partial upload
-// and is deleted. An error means the outcome is unknown; the entry is kept.
+// complete (the window is marked uploaded). Otherwise, if the block is still
+// kept locally, the entry stays and its upload resumes; anything else is a
+// partial upload and is deleted. An error means the outcome is unknown; the
+// entry is kept.
 func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (complete bool, err error) {
 	k := key(mint)
 	id, perr := ulid.Parse(idStr)
@@ -412,6 +492,9 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 		return false, err
 	}
 	if !complete {
+		if s.hasKeptBlock(mint, idStr) {
+			return false, nil // the next sync resumes its upload
+		}
 		if err := blockbuilder.DeletePartial(ctx, s.bkt, id); err != nil {
 			// Not a block without meta.json, so no duplicate; the compactor cleans it up eventually.
 			level.Warn(s.logger).Log("msg", "could not delete partial upload", "ulid", idStr, "err", err)
@@ -428,6 +511,7 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 	s.mu.Lock()
 	s.covered = append(s.covered, interval{mint, mint + s.dur(), now})
 	s.mu.Unlock()
+	s.dropAttempt(mint) // a kept block is not needed any more
 	s.windows.WithLabelValues("recovered").Inc()
 	level.Info(s.logger).Log("msg", "in-flight upload was complete, window marked shipped", "ulid", idStr)
 	return true, nil
@@ -890,14 +974,19 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 }
 
 // upload uploads the kept block of a window. On failure the block and the
-// in-flight entry are kept, so a retry re-uploads the same ULID.
+// in-flight entry are kept, so a retry uploads the same ULID, resuming where
+// the failed attempt stopped (also after a restart, see adoptKeptBlocks).
 func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int64, a *attempt) error {
 	st := a.block
 	id := st.ULID.String()
+	uctx, done := s.uploadContext(ctx, logger, id)
+	defer done()
 	t0 := time.Now()
-	if err := blockbuilder.Upload(ctx, logger, s.bkt, st.Dir); err != nil {
+	skipped, err := blockbuilder.Upload(uctx, logger, s.bkt, st.Dir)
+	s.resumedBytes.Add(float64(skipped))
+	if err != nil {
 		// The response may have been lost after meta.json was stored.
-		complete, exErr := s.bkt.Exists(ctx, path.Join(id, blockbuilder.MetaFilename))
+		complete, exErr := s.bkt.Exists(uctx, path.Join(id, blockbuilder.MetaFilename))
 		switch {
 		case exErr != nil:
 			return &bucketError{fmt.Errorf("upload %s: %v; existence check failed too: %w", id, err, exErr)}
@@ -926,6 +1015,36 @@ func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int6
 	s.blockSeries.Set(float64(st.Series))
 	s.blockSamples.Set(float64(st.Samples))
 	return nil
+}
+
+// uploadContext returns the context of an upload. When ctx is cancelled (the
+// bridge shuts down), the upload continues for ShutdownUploadTimeout before it
+// is cancelled too. done must be called when the upload returns.
+func (s *Shipper) uploadContext(ctx context.Context, logger log.Logger, id string) (uctx context.Context, done func()) {
+	grace := s.opts.ShutdownUploadTimeout
+	if grace <= 0 {
+		return ctx, func() {}
+	}
+	uctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+	)
+	stop := context.AfterFunc(ctx, func() {
+		level.Info(logger).Log("msg", "shutting down: letting the upload in progress finish", "ulid", id, "timeout", grace)
+		mu.Lock()
+		timer = time.AfterFunc(grace, cancel)
+		mu.Unlock()
+	})
+	return uctx, func() {
+		stop()
+		mu.Lock()
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
 }
 
 // exportFormat is the configured format, or JSON after a native export failed.

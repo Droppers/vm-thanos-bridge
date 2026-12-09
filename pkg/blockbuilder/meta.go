@@ -20,6 +20,7 @@ import (
 	"sort"
 
 	"github.com/go-kit/log"
+	"github.com/go-kit/log/level"
 	"github.com/oklog/ulid/v2"
 	"github.com/thanos-io/objstore"
 )
@@ -121,33 +122,109 @@ func writeMeta(dir string, m *Meta) error {
 	return os.Rename(tmp, filepath.Join(dir, MetaFilename))
 }
 
-// Upload uploads a block directory to the bucket: chunks, index, then meta.json.
-func Upload(ctx context.Context, logger log.Logger, bkt objstore.Bucket, dir string) error {
+// Upload uploads a block directory to the bucket: chunks, index, then
+// meta.json. It returns the bytes it did not upload again.
+//
+// An upload resumes where an interrupted attempt of the same block stopped:
+// chunk and index files already in the bucket with their full size are
+// skipped. That is safe because a block's ULID is only ever used for this one
+// local block (a rebuild gets a new ULID), and an object only has its full
+// size once all of it was written (object stores commit uploads as a whole; an
+// interrupted write to the filesystem provider leaves a shorter file), so an
+// object of the right size under this ULID holds these bytes. meta.json, which
+// makes the block visible to Thanos, is always uploaded, and last.
+func Upload(ctx context.Context, logger log.Logger, bkt objstore.Bucket, dir string) (skippedBytes int64, err error) {
 	id, err := ulid.Parse(filepath.Base(dir))
 	if err != nil {
-		return fmt.Errorf("not a block dir: %w", err)
+		return 0, fmt.Errorf("not a block dir: %w", err)
 	}
 	metaBytes, err := os.ReadFile(filepath.Join(dir, MetaFilename))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	m, err := ReadMeta(bytes.NewReader(metaBytes))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(m.Thanos.Labels) == 0 {
-		return errors.New("refusing to upload a block without external labels")
+		return 0, errors.New("refusing to upload a block without external labels")
 	}
-	if err := objstore.UploadDir(ctx, logger, bkt, filepath.Join(dir, ChunksDirname), path.Join(id.String(), ChunksDirname)); err != nil {
-		return fmt.Errorf("upload chunks: %w", err)
+	chunks, err := os.ReadDir(filepath.Join(dir, ChunksDirname))
+	if err != nil {
+		return 0, err
 	}
-	if err := objstore.UploadFile(ctx, logger, bkt, filepath.Join(dir, IndexFilename), path.Join(id.String(), IndexFilename)); err != nil {
-		return fmt.Errorf("upload index: %w", err)
+	var files []string // relative to dir, in upload order
+	for _, e := range chunks {
+		if !e.IsDir() {
+			files = append(files, path.Join(ChunksDirname, e.Name()))
+		}
+	}
+	files = append(files, IndexFilename)
+	skippedFiles := 0
+	for _, rel := range files {
+		src, dst := filepath.Join(dir, filepath.FromSlash(rel)), path.Join(id.String(), rel)
+		info, err := os.Stat(src)
+		if err != nil {
+			return skippedBytes, err
+		}
+		attrs, err := bkt.Attributes(ctx, dst)
+		switch {
+		case err == nil && attrs.Size == info.Size():
+			skippedBytes += info.Size()
+			skippedFiles++
+			continue
+		case err != nil && !bkt.IsObjNotFoundErr(err):
+			return skippedBytes, fmt.Errorf("check %s: %w", dst, err)
+		}
+		if err := objstore.UploadFile(ctx, logger, bkt, src, dst); err != nil {
+			return skippedBytes, fmt.Errorf("upload %s: %w", rel, err)
+		}
+	}
+	if skippedFiles > 0 {
+		level.Info(logger).Log("msg", "resumed upload: files stored by an earlier attempt are not uploaded again",
+			"ulid", id, "skipped_files", skippedFiles, "skipped_bytes", skippedBytes)
 	}
 	if err := bkt.Upload(ctx, path.Join(id.String(), MetaFilename), bytes.NewReader(metaBytes)); err != nil {
-		return fmt.Errorf("upload meta.json: %w", err)
+		return skippedBytes, fmt.Errorf("upload meta.json: %w", err)
 	}
-	return nil
+	return skippedBytes, nil
+}
+
+// LoadBlock opens a complete block directory written by Build (for example
+// one kept across a restart): it reads meta.json and checks that every file
+// it lists is present with its recorded size.
+func LoadBlock(dir string) (*Stats, *Meta, error) {
+	f, err := os.Open(filepath.Join(dir, MetaFilename))
+	if err != nil {
+		return nil, nil, err
+	}
+	m, err := ReadMeta(f)
+	f.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	if m.ULID.String() != filepath.Base(dir) {
+		return nil, nil, fmt.Errorf("meta.json is for block %s, not %s", m.ULID, filepath.Base(dir))
+	}
+	if len(m.Thanos.Files) == 0 {
+		return nil, nil, errors.New("meta.json lists no files")
+	}
+	for _, mf := range m.Thanos.Files {
+		if mf.RelPath == MetaFilename {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(mf.RelPath)))
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.Size() != mf.SizeBytes {
+			return nil, nil, fmt.Errorf("%s has %d bytes, meta.json says %d", mf.RelPath, info.Size(), mf.SizeBytes)
+		}
+	}
+	return &Stats{
+		ULID: m.ULID, Dir: dir, MinTime: m.MinTime, MaxTime: m.MaxTime,
+		Series: m.Stats.NumSeries, Chunks: m.Stats.NumChunks, Samples: m.Stats.NumSamples,
+	}, m, nil
 }
 
 // DeletePartial removes the objects of a block whose meta.json was never

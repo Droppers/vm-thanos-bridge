@@ -53,6 +53,7 @@ services:
   bridge:
     image: ${BRIDGE_IMAGE:-ghcr.io/droppers/vm-thanos-bridge:latest}
     restart: unless-stopped
+    stop_grace_period: 5m30s   # lets a block upload in progress finish (--shipper.shutdown-upload-timeout)
     command:
       - run
       - --vm.url=http://victoriametrics:8428

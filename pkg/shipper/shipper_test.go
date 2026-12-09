@@ -89,11 +89,33 @@ type faultyBucket struct {
 	failExists int
 	// uploads counts upload attempts of meta.json/chunks.
 	chunkUploads int
+	// failIndexUploads: number of index uploads that fail (not stored).
+	failIndexUploads int
+	// uploads counts upload attempts per object name.
+	uploads map[string]int
+	// hold, if set, runs before an upload (without the lock) and can block it.
+	hold func(ctx context.Context, name string) error
 }
 
 func (b *faultyBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...objstore.ObjectUploadOption) error {
 	b.mu.Lock()
+	hold := b.hold
+	b.mu.Unlock()
+	if hold != nil {
+		if err := hold(ctx, name); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.uploads == nil {
+		b.uploads = map[string]int{}
+	}
+	b.uploads[name]++
+	if strings.HasSuffix(name, "/index") && b.failIndexUploads > 0 {
+		b.failIndexUploads--
+		return errors.New("injected index upload failure")
+	}
 	if strings.HasSuffix(name, "/meta.json") && b.lostMetaResponses > 0 {
 		b.lostMetaResponses--
 		if err := b.Bucket.Upload(ctx, name, r, opts...); err != nil {
@@ -123,6 +145,12 @@ func (b *faultyBucket) Exists(ctx context.Context, name string) (bool, error) {
 }
 
 func (b *faultyBucket) set(fn func()) { b.mu.Lock(); fn(); b.mu.Unlock() }
+
+func (b *faultyBucket) uploadCount(name string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.uploads[name]
+}
 
 type clock struct{ t time.Time }
 
@@ -429,6 +457,182 @@ func TestCrashDuringUploadIsReconciled(t *testing.T) {
 	}
 	if len(blocks(t, inner)[w10]) != 1 || len(blocks(t, inner)[w08]) != 1 {
 		t.Fatalf("want exactly one block per window: %v", blocks(t, inner))
+	}
+}
+
+// interruptFirstUpload ships with a bucket that fails the first index upload,
+// so the oldest window (06:00) is left with its chunks stored, no meta.json,
+// and the block kept locally. It returns the block's ULID.
+func interruptFirstUpload(t *testing.T, dir string, bkt *faultyBucket, c *clock) string {
+	t.Helper()
+	bkt.set(func() { bkt.failIndexUploads = 1 })
+	s, exports := newShipper(t, dir, bkt, c)
+	prepare(t, s)
+	if err := s.Sync(context.Background()); err == nil {
+		t.Fatal("expected the index upload to fail")
+	}
+	id := s.st.Inflight[key(w06)]
+	if id == "" || exports.Load() != 1 {
+		t.Fatalf("want the 06:00 block in flight after one build: %q, %d exports", id, exports.Load())
+	}
+	if got := objects(t, bkt, id+"/"); got != 1 {
+		t.Fatalf("want only the chunk file of the interrupted upload in the bucket, got %d objects", got)
+	}
+	return id
+}
+
+func TestRestartResumesInterruptedUpload(t *testing.T) {
+	dir := t.TempDir()
+	inner := objstore.NewInMemBucket()
+	bkt := &faultyBucket{Bucket: inner}
+	c := &clock{t0}
+	id := interruptFirstUpload(t, dir, bkt, c)
+	chunk := id + "/chunks/000001"
+
+	s, exports := newShipper(t, dir, bkt, c) // restart: the built block is still on disk
+	prepare(t, s)
+	if objects(t, inner, id+"/") != 1 {
+		t.Fatal("the partial upload of a kept block must not be deleted")
+	}
+	if err := s.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertOneBlockPerWindow(t, inner, 3)
+	if got := blocks(t, inner)[w06][0]; got != id {
+		t.Fatalf("the kept block must be uploaded, not rebuilt: got %s, want %s", got, id)
+	}
+	if exports.Load() != 2 {
+		t.Fatalf("only the two other windows may be built after the restart, got %d exports", exports.Load())
+	}
+	if n := bkt.uploadCount(chunk); n != 1 {
+		t.Fatalf("the chunk file stored before the restart must not be uploaded again: %d uploads", n)
+	}
+	if testutil.ToFloat64(s.resumedBytes) <= 0 {
+		t.Fatal("resumed bytes not counted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, id)); !os.IsNotExist(err) {
+		t.Fatal("the kept block must be removed once uploaded")
+	}
+	if len(s.st.Inflight) != 0 {
+		t.Fatalf("in-flight not cleared: %v", s.st.Inflight)
+	}
+}
+
+func TestRestartRebuildsWhenKeptBlockIsUnusable(t *testing.T) {
+	for name, tc := range map[string]struct {
+		damage func(t *testing.T, blockDir string)
+		mods   []func(*Options)
+	}{
+		"external labels changed": {mods: []func(*Options){func(o *Options) {
+			o.ExternalLabels = labels.FromStrings("cluster", "b", "prometheus_replica", "vm-0")
+		}}},
+		"local block damaged": {damage: func(t *testing.T, blockDir string) {
+			if err := os.Truncate(filepath.Join(blockDir, "chunks", "000001"), 10); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			inner := objstore.NewInMemBucket()
+			bkt := &faultyBucket{Bucket: inner}
+			c := &clock{t0}
+			id := interruptFirstUpload(t, dir, bkt, c)
+			if tc.damage != nil {
+				tc.damage(t, filepath.Join(dir, id))
+			}
+
+			s, exports := newShipper(t, dir, bkt, c, tc.mods...)
+			prepare(t, s)
+			if objects(t, inner, id+"/") != 0 {
+				t.Fatal("the partial upload must be deleted when its block can't be resumed")
+			}
+			if _, err := os.Stat(filepath.Join(dir, id)); !os.IsNotExist(err) {
+				t.Fatal("the unusable local block must be removed")
+			}
+			if err := s.Sync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			assertOneBlockPerWindow(t, inner, 3)
+			if blocks(t, inner)[w06][0] == id || exports.Load() != 3 {
+				t.Fatalf("the window must be built again: %d exports", exports.Load())
+			}
+		})
+	}
+}
+
+func TestShutdownLetsUploadFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		finish  bool // the held upload completes during the shutdown
+	}{
+		{"upload completes within the timeout", time.Minute, true},
+		{"timeout aborts the upload", 50 * time.Millisecond, false},
+		{"no timeout aborts right away", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			inner := objstore.NewInMemBucket()
+			started, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			bkt := &faultyBucket{Bucket: inner}
+			bkt.hold = func(ctx context.Context, name string) error {
+				if !strings.HasSuffix(name, "/index") {
+					return nil
+				}
+				first := false
+				once.Do(func() { first = true; close(started) })
+				if !first {
+					return nil
+				}
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			c := &clock{t0}
+			s, _ := newShipper(t, dir, bkt, c, func(o *Options) { o.ShutdownUploadTimeout = tc.timeout })
+			prepare(t, s)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			errc := make(chan error, 1)
+			go func() { errc <- s.Sync(ctx) }()
+			<-started
+			cancel() // shutdown while the 06:00 block is being uploaded
+			if tc.finish {
+				time.Sleep(50 * time.Millisecond)
+				close(release)
+			}
+			select {
+			case <-errc:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Sync did not return after the shutdown")
+			}
+
+			if tc.finish {
+				if st, _ := s.WindowStatus(w06); st != statusUploaded || len(blocks(t, inner)) != 1 || len(s.st.Inflight) != 0 {
+					t.Fatalf("the upload in progress must finish and nothing else start: status %q, blocks %v", st, blocks(t, inner))
+				}
+				return
+			}
+			id := s.st.Inflight[key(w06)]
+			if id == "" || len(blocks(t, inner)) != 0 {
+				t.Fatalf("the aborted upload must stay in flight and incomplete: %q %v", id, blocks(t, inner))
+			}
+			// The next start resumes it.
+			bkt.set(func() { bkt.hold = nil })
+			s2, exports := newShipper(t, dir, bkt, c)
+			prepare(t, s2)
+			if err := s2.Sync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := blocks(t, inner)[w06]; len(got) != 1 || got[0] != id || exports.Load() != 2 {
+				t.Fatalf("the aborted block must be resumed after the restart: %v, %d exports", got, exports.Load())
+			}
+		})
 	}
 }
 

@@ -232,7 +232,8 @@ func writeBlock(ctx context.Context, dir string, sorter *extsort.Sorter, st *Sta
 // CleanupWorkDirs removes leftovers of interrupted builds: work dirs and
 // completed block dirs (a crash between building and the post-upload cleanup
 // leaves those behind; their windows are rebuilt or reconciled by the shipper).
-func CleanupWorkDirs(dir string) error {
+// Block dirs for which keep returns true (blocks whose upload resumes) stay.
+func CleanupWorkDirs(dir string, keep func(name string) bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -243,6 +244,9 @@ func CleanupWorkDirs(dir string) error {
 	for _, e := range entries {
 		name := e.Name()
 		_, ulidErr := ulid.Parse(name)
+		if ulidErr == nil && keep != nil && keep(name) {
+			continue
+		}
 		if e.IsDir() && (strings.HasSuffix(name, ".work") || ulidErr == nil) {
 			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 				return err

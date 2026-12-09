@@ -163,7 +163,9 @@ vm-thanos-bridge run \
 ```
 
 Configure VictoriaMetrics with a `-retentionPeriod` a little longer than `--store.retention`, and
-keep `--shipper.max-catch-up` below it. Targets and metadata are read from `--vm.url`; when vmagent
+keep `--shipper.max-catch-up` below it. Give the pod a `terminationGracePeriodSeconds` a little
+above `--shipper.shutdown-upload-timeout` (default 5m), so a restart lets a block upload in progress
+finish instead of interrupting it. Targets and metadata are read from `--vm.url`; when vmagent
 scrapes, add `--targets.url=http://localhost:8429`.
 
 Register the bridge with Thanos Query like a sidecar, and deduplicate on the replica label, at query
@@ -218,6 +220,24 @@ vm-thanos-bridge run \
   `-search.maxExportDuration`) must allow one such request. With replication, `series/count` counts
   every replica, so the automatic split may use more requests than needed.
 
+## Security
+
+The bridge has no authentication of its own; protect it like a Thanos sidecar.
+
+* **gRPC (StoreAPI and the other Thanos APIs).** Anyone who can reach `--grpc.address` can read all
+  data within the retention, and the Rules and Targets APIs expose your alerting rules and scrape
+  targets. Keep the port on a trusted network, or enable TLS: `--grpc.tls-cert` and
+  `--grpc.tls-key` encrypt the connection, and `--grpc.tls-client-ca` also requires clients (Thanos
+  Query) to present a certificate signed by that CA. The files are read again when they change, so
+  rotated certificates (e.g. from cert-manager) are used without a restart. Thanos Query connects
+  with `--grpc-client-tls-secure`, `--grpc-client-tls-ca`, `--grpc-client-tls-cert` and
+  `--grpc-client-tls-key` (the same flags as for TLS-enabled sidecars). These flags correspond to the
+  sidecar's `--grpc-server-tls-*` flags.
+* **HTTP (`--http.address`).** `/metrics`, the health endpoints and, if enabled, `/debug/pprof` are
+  served without TLS or authentication. Keep the port internal; enable pprof only while debugging.
+* **Object storage and VictoriaMetrics.** The bridge needs write access to the bucket (it uploads,
+  and deletes its own partial uploads) and read access to VictoriaMetrics' export and series APIs.
+
 ## Configuration
 
 ### `vm-thanos-bridge run`
@@ -229,6 +249,10 @@ vm-thanos-bridge run \
 | `--label` | | External label `name=value`, repeatable |
 | `--replica-label` | `prometheus_replica` | External label(s) Thanos deduplicates on, repeatable |
 | `--grpc.address` | `:10901` | StoreAPI / InfoAPI / gRPC health |
+| `--grpc.tls-cert` | | Server certificate (PEM) for gRPC; plaintext when empty. Reloaded when the file changes. See [Security](#security) |
+| `--grpc.tls-key` | | Its private key (PEM) |
+| `--grpc.tls-client-ca` | | CA for client certificates (PEM): enables mutual TLS, clients without a valid certificate are rejected |
+| `--grpc.tls-min-version` | `1.3` | Minimum TLS version: `1.0`, `1.1`, `1.2` or `1.3` |
 | `--http.address` | `:10902` | `/metrics`, `/-/healthy`, `/-/ready` |
 | `--http.enable-pprof` | `false` | Also serve `/debug/pprof` (unauthenticated) |
 | `--objstore.config-file` | | Thanos objstore configuration; shipping is disabled when empty |
@@ -252,6 +276,7 @@ vm-thanos-bridge run \
 | `--shipper.interval` | `1m` | How often to look for closed windows |
 | `--shipper.run-buffer-mb` | `64` | Block build memory before spilling a sorted run |
 | `--shipper.scan-bucket` | `true` | Scan the bucket on start so overlapping blocks are never uploaded |
+| `--shipper.shutdown-upload-timeout` | `5m` | On shutdown, let an upload in progress finish for up to this long (`0` = abort it). A second signal stops right away. Set the pod's `terminationGracePeriodSeconds` above it |
 | `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
 | `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
 | `--shipper.export-format` | `native` | `native` (`/api/v1/export/native`; falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
@@ -303,6 +328,7 @@ vm-thanos-bridge run \
 | `vmbridge_shipper_last_uploaded_window_end_timestamp_seconds` | End of the most recently uploaded window |
 | `vmbridge_shipper_phase_duration_seconds{phase}` | Duration of the ingest, write and upload phases |
 | `vmbridge_shipper_last_block_series`, `..._samples` | Size of the last uploaded block |
+| `vmbridge_shipper_upload_resumed_bytes_total` | Bytes not uploaded again because an interrupted earlier attempt of the same block had stored them |
 | `vmbridge_shipper_native_export_fallbacks_total` | Windows built again with the JSON export because the native export could not be decoded |
 | `vmbridge_store_requests_total{method,result}` | StoreAPI requests |
 | `vmbridge_store_request_duration_seconds{method}` | StoreAPI latency |
@@ -327,6 +353,12 @@ increase of `vmbridge_shipper_windows_total{result="abandoned"}`.
   Before a window is ever built again, an in-flight block is resolved against the bucket: a block with
   `meta.json` counts as shipped, anything else is deleted as a partial upload. While the outcome is
   unknown (the object storage cannot be reached), nothing is rebuilt.
+* **Interrupted uploads resume.** A built block stays in `--shipper.dir` until it is uploaded, also
+  across restarts: after a crash or a restart, the upload continues with the same block (if it is
+  complete and still matches the window and external labels) instead of building the window again,
+  and files that an earlier attempt stored completely are not uploaded again. On shutdown, an upload
+  in progress may finish first (`--shipper.shutdown-upload-timeout`). A build that is interrupted
+  starts over.
 * **Backoff instead of busy retries.** Failed windows back off exponentially. An object storage error
   pauses the shipper as a whole, so an outage neither rebuilds every pending window from VictoriaMetrics
   over and over nor fills the disk with built blocks.
