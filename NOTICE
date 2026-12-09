@@ -12,6 +12,10 @@ This product includes software developed at The Thanos Authors
   - pkg/shard reimplements the vertical query sharding hash of Thanos'
     storepb.ShardMatcher.
 
+pkg/xorchunk reimplements the XOR chunk encoding of Prometheus' tsdb/chunkenc
+(https://github.com/prometheus/prometheus, Apache License 2.0); its output is
+tested byte for byte against Prometheus' encoder.
+
 pkg/vm/native.go ports the decoding of VictoriaMetrics' native export format (from lib/encoding,
 lib/decimal and lib/storage of https://github.com/VictoriaMetrics/VictoriaMetrics, Copyright
 VictoriaMetrics, Inc., licensed under the Apache License 2.0).

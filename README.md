@@ -464,6 +464,7 @@ changes with upgrade notes.
 
 ```sh
 make test         # unit tests
+make bench        # benchmarks of chunk encoding, native export decoding and block building
 make build        # bin/vm-thanos-bridge and bin/loadgen (synthetic data generator)
 make image        # container image for the host architecture
 make push REGISTRY=ghcr.io/<you> TAG=<tag>   # multi-arch image

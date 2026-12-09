@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -258,5 +260,31 @@ func TestPartialResponsesAreErrors(t *testing.T) {
 	}
 	if _, err := c.SeriesCount(ctx); err == nil {
 		t.Error("series count: partial response accepted")
+	}
+}
+
+func TestSortDedupFastPathMatchesSort(t *testing.T) {
+	rng := rand.New(rand.NewSource(3))
+	for range 5000 {
+		var ts []int64
+		var vs []float64
+		x := int64(0)
+		for range 1 + rng.Intn(50) {
+			x += int64(rng.Intn(3)) // many duplicates
+			ts = append(ts, x)
+			vs = append(vs, []float64{1, 2, math.NaN(), math.Float64frombits(value.StaleNaN), -1}[rng.Intn(5)])
+		}
+		a := Series{Timestamps: slices.Clone(ts), Values: slices.Clone(vs)}
+		b := Series{Timestamps: slices.Clone(ts), Values: slices.Clone(vs)}
+		sortDedup(&a)
+		sortDedupSlow(&b)
+		if !slices.Equal(a.Timestamps, b.Timestamps) || len(a.Values) != len(b.Values) {
+			t.Fatalf("timestamps differ: %v vs %v", a.Timestamps, b.Timestamps)
+		}
+		for i := range a.Values {
+			if math.Float64bits(a.Values[i]) != math.Float64bits(b.Values[i]) {
+				t.Fatalf("value %d differs", i)
+			}
+		}
 	}
 }

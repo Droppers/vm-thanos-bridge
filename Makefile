@@ -4,9 +4,13 @@ REGISTRY ?=
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: test build linux image push dist proto shardcheck smoke e2e
+.PHONY: test bench build linux image push dist proto shardcheck smoke e2e
 test:
 	go test ./...
+
+# Hot paths of block building: chunk encoding, native export decoding, the build pipeline.
+bench:
+	go test -run '^$$' -bench . -benchmem ./pkg/xorchunk ./pkg/vm ./pkg/blockbuilder
 
 build:
 	go build -ldflags='-X main.version=$(VERSION)' -o bin/vm-thanos-bridge ./cmd/vm-thanos-bridge

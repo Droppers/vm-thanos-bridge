@@ -408,6 +408,27 @@ func decodeValue(v *fastjson.Value) (float64, error) {
 // sortDedup sorts samples by time; duplicate timestamps are resolved
 // independently of their order (xorchunk.Resolve).
 func sortDedup(s *Series) {
+	if !slices.IsSorted(s.Timestamps) {
+		sortDedupSlow(s)
+		return
+	}
+	// Already in order (always the case for VictoriaMetrics' storage blocks):
+	// fold runs of equal timestamps in place, like the stable sort below.
+	ts, vs := s.Timestamps, s.Values
+	n := 0
+	for i := range ts {
+		if n > 0 && ts[n-1] == ts[i] {
+			vs[n-1] = xorchunk.Resolve(vs[n-1], vs[i])
+			continue
+		}
+		ts[n], vs[n] = ts[i], vs[i]
+		n++
+	}
+	s.Timestamps, s.Values = ts[:n], vs[:n]
+}
+
+// sortDedupSlow sorts samples by timestamp (stable) and resolves duplicates.
+func sortDedupSlow(s *Series) {
 	idx := make([]int, len(s.Timestamps))
 	for i := range idx {
 		idx[i] = i
