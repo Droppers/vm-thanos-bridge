@@ -27,7 +27,8 @@ First public release.
   Operator's generated configuration.
 - `build-block`: builds (and optionally uploads) the block of one window.
 - `verify`: continuous correctness checks, a differential fuzzer (bridge vs Store Gateway on the same
-  windows) and query checks (Thanos Query vs Query Frontend, and vs a reference stack).
+  windows; differences are rechecked to tell transient from persistent ones, `--replay` reruns
+  reported cases) and query checks (Thanos Query vs Query Frontend, and vs a reference stack).
 - `version` and the `vmbridge_build_info` metric.
 - VictoriaMetrics cluster support: `--vm.url` can point at vmselect
   (`/select/<tenant>/prometheus`). Requests are sent with `deny_partial_response=1` and partial

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 // bridge uses (exact time-range semantics for series and labels).
 type fakeVM struct {
 	series []fakeSeries
+	bad    atomic.Int32 // the next exports return wrong values (transient differences)
 }
 
 type fakeSeries struct {
@@ -150,8 +152,15 @@ func (f *fakeVM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.URL.Path == "/api/v1/export":
+		wrong := f.bad.Add(-1) >= 0
 		for i := len(sel) - 1; i >= 0; i-- { // VictoriaMetrics' order is not sorted
 			s := sel[i]
+			if wrong {
+				s.vs = append([]float64(nil), s.vs...)
+				for j := range s.vs {
+					s.vs[j] += 1000
+				}
+			}
 			var vs []string
 			for _, v := range s.vs {
 				if math.Float64bits(v) == value.StaleNaN {
@@ -228,6 +237,10 @@ const w2h = int64(2 * time.Hour / time.Millisecond)
 
 // newFuzzer compares a bridge over ref (the "reference") with a bridge over cand.
 func newFuzzer(t *testing.T, ref, cand *fakeVM, candWindow int64, seed int64) (*Fuzzer, *prometheus.Registry) {
+	return newFuzzerOpts(t, ref, cand, candWindow, FuzzOptions{Seed: seed, RecheckDelay: -1})
+}
+
+func newFuzzerOpts(t *testing.T, ref, cand *fakeVM, candWindow int64, opts FuzzOptions) (*Fuzzer, *prometheus.Registry) {
 	t.Helper()
 	reg := prometheus.NewRegistry()
 	var fz *Fuzzer
@@ -235,7 +248,7 @@ func newFuzzer(t *testing.T, ref, cand *fakeVM, candWindow int64, seed int64) (*
 	rc := serve(t, ref, w2h, inBucket)
 	cc := serve(t, cand, candWindow, inBucket)
 	fz = NewFuzzer(thanospb.NewStoreClient(rc), thanospb.NewInfoClient(rc), thanospb.NewStoreClient(cc),
-		FuzzOptions{ExternalLabels: ext, MaxAge: 30 * time.Hour, Seed: seed, MaxSeries: 40}, log.NewNopLogger(), reg)
+		FuzzOptions{ExternalLabels: ext, MaxAge: 30 * time.Hour, Seed: opts.Seed, MaxSeries: 40, RecheckDelay: opts.RecheckDelay}, log.NewNopLogger(), reg)
 	if err := fz.RefreshCoverage(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -486,5 +499,74 @@ func TestGroupByReplica(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("%s: got %q (%v), want %q", in, got, err, want)
 		}
+	}
+}
+
+func TestRecheckTellsTransientFromPersistent(t *testing.T) {
+	ref := newFakeVM(time.Now().UnixMilli())
+	cand := ref.clone()
+	fz, _ := newFuzzerOpts(t, ref, cand, w2h, FuzzOptions{Seed: 5, RecheckDelay: 10 * time.Millisecond})
+	// Transient: the candidate's next export is wrong, the recheck's is right.
+	var transient *Report
+	for i := 0; i < 200 && transient == nil; i++ {
+		cand.bad.Store(1)
+		if rep := fz.Case(context.Background()); rep != nil && rep.Result != nil && !rep.Result.OK() {
+			transient = rep
+		}
+	}
+	cand.bad.Store(0)
+	if transient == nil || !transient.Transient || transient.Recheck == nil || !transient.Recheck.OK() {
+		t.Fatalf("transient difference not recognised: %+v", transient)
+	}
+	if n := testutil.ToFloat64(fz.m.cases.WithLabelValues(transient.API, "mismatch_transient")); n == 0 {
+		t.Error("mismatch_transient not counted")
+	}
+	// Persistent: every export is wrong.
+	cand.bad.Store(1 << 30)
+	var persistent *Report
+	for i := 0; i < 200 && persistent == nil; i++ {
+		if rep := fz.Case(context.Background()); rep != nil && rep.Result != nil && !rep.Result.OK() {
+			persistent = rep
+		}
+	}
+	if persistent == nil || persistent.Transient || persistent.Recheck == nil || persistent.Recheck.OK() {
+		t.Fatalf("persistent difference not recognised: %+v", persistent)
+	}
+	// Replay reproduces it (still wrong), and is clean once the data is right.
+	if res, err := fz.Replay(context.Background(), *persistent); err != nil || res.OK() {
+		t.Fatalf("replay of a persistent difference: %v %+v", err, res)
+	}
+	cand.bad.Store(0)
+	if res, err := fz.Replay(context.Background(), *persistent); err != nil || !res.OK() {
+		t.Fatalf("replay with correct data: %v %+v", err, res)
+	}
+}
+
+func TestCompareLimited(t *testing.T) {
+	mk := func(keys ...string) *seriesSet {
+		s := &seriesSet{series: map[string]*decodedSeries{}}
+		for _, k := range keys {
+			s.order = append(s.order, k)
+			s.series[k] = &decodedSeries{samples: []sample{{1, math.Float64bits(1)}, {2, math.Float64bits(2)}}, chunks: map[chunkRef][]byte{}}
+		}
+		return s
+	}
+	full := mk("a", "b", "c", "d", "e")
+	if r := compareLimited(full, mk("a", "b", "c"), false, 3); !r.OK() || r.Info[InfoLimitOther] != 2 || r.Series != 3 {
+		t.Fatalf("subset: %+v", r)
+	}
+	if r := compareLimited(full, mk("a", "b"), false, 3); r.Mismatches[KindLimit] != 1 {
+		t.Fatalf("too few: %+v", r)
+	}
+	if r := compareLimited(full, mk("a", "b", "x"), false, 3); r.Mismatches[KindExtraInBridge] != 1 {
+		t.Fatalf("series not in the reference: %+v", r)
+	}
+	if r := compareLimited(mk("a", "b"), mk("a", "b"), false, 3); !r.OK() {
+		t.Fatalf("fewer available than the limit: %+v", r)
+	}
+	c := mk("a", "b", "c")
+	c.series["b"].samples[1].v = math.Float64bits(5)
+	if r := compareLimited(full, c, false, 3); r.Mismatches[KindValueDiffers] != 1 {
+		t.Fatalf("different data: %+v", r)
 	}
 }

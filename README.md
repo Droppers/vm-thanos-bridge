@@ -265,7 +265,10 @@ vm-thanos-bridge run \
     `WithoutReplicaLabels`, `SkipChunks`) are answered by Thanos Store Gateway from the blocks one
     replica uploaded, and by the bridge code in-process from that replica's VictoriaMetrics. The
     answers must match sample for sample, and chunks byte for byte. Known differences (VictoriaMetrics'
-    day-granular series index, values rounded differently after merges) are counted separately.
+    day-granular series index, values rounded differently after merges) are counted separately. A case
+    with differences is run again after `--fuzz.recheck-delay` (30s): if the recheck is clean, it is
+    counted as transient. Requests with a limit are compared with Store Gateway's complete answer, since
+    it applies limits per block. `--replay=<file>` runs the cases of a `/mismatches` dump again.
   * **Query checks** (`--query.url`, `--query.frontend-url`, `--query.reference-url`,
     `--query.file`): range queries through Query Frontend must equal Thanos Query's exactly, with
     Query split at the same interval (`--query.frontend-split-interval`; the first range of a query

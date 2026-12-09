@@ -46,6 +46,10 @@ type FuzzOptions struct {
 	Timeout time.Duration
 	// Seed for the random generator (0 = time based).
 	Seed int64
+	// RecheckDelay: a case with differences is run again after this delay; if the
+	// recheck is clean, the differences are counted as transient (e.g. a block being
+	// replaced in Store Gateway at that moment). Default 30s; negative disables it.
+	RecheckDelay time.Duration
 }
 
 func (o *FuzzOptions) defaults() {
@@ -70,6 +74,9 @@ func (o *FuzzOptions) defaults() {
 	if o.Seed == 0 {
 		o.Seed = time.Now().UnixNano()
 	}
+	if o.RecheckDelay == 0 {
+		o.RecheckDelay = 30 * time.Second
+	}
 }
 
 type interval struct{ min, max int64 } // ms, inclusive
@@ -83,6 +90,10 @@ type Report struct {
 	RefError string    `json:"reference_error,omitempty"`
 	Error    string    `json:"bridge_error,omitempty"`
 	Result   *Result   `json:"result,omitempty"`
+	// Recheck is the result of the same requests after FuzzOptions.RecheckDelay;
+	// Transient means the recheck found no difference.
+	Recheck   *Result `json:"recheck,omitempty"`
+	Transient bool    `json:"transient,omitempty"`
 }
 
 // Fuzzer sends the same random StoreAPI requests to a reference (Thanos Store
@@ -110,6 +121,7 @@ type Fuzzer struct {
 type fuzzMetrics struct {
 	cases      *prometheus.CounterVec
 	mismatches *prometheus.CounterVec
+	transient  *prometheus.CounterVec
 	info       *prometheus.CounterVec
 	series     *prometheus.CounterVec
 	samples    prometheus.Counter
@@ -128,9 +140,11 @@ func NewFuzzer(ref thanospb.StoreClient, refInfo thanospb.InfoClient, cand thano
 		rnd: rand.New(rand.NewSource(opts.Seed)),
 		m: &fuzzMetrics{
 			cases: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_fuzz_cases_total",
-				Help: "Fuzz cases by API and result (ok, mismatch, error_reference, error_vm_unavailable, skipped)."}, []string{"api", "result"}),
+				Help: "Fuzz cases by API and result (ok, mismatch, mismatch_transient, error_reference, error_vm_unavailable, skipped)."}, []string{"api", "result"}),
 			mismatches: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_fuzz_mismatches_total",
-				Help: "Differences between bridge and reference by kind (series or samples, see kind)."}, []string{"api", "kind"}),
+				Help: "Differences between bridge and reference by kind (series or samples, see kind) that persisted in the recheck."}, []string{"api", "kind"}),
+			transient: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_fuzz_transient_mismatches_total",
+				Help: "Differences that were gone when the case was run again after the recheck delay."}, []string{"api", "kind"}),
 			info: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_fuzz_expected_differences_total",
 				Help: "Known, expected differences by kind."}, []string{"api", "kind"}),
 			series: f.NewCounterVec(prometheus.CounterOpts{Name: "vmverify_fuzz_series_compared_total",
@@ -514,9 +528,6 @@ func (f *Fuzzer) record(api string, rep *Report) {
 	case res == nil:
 		return
 	}
-	for k, v := range res.Mismatches {
-		f.m.mismatches.WithLabelValues(api, k).Add(float64(v))
-	}
 	for k, v := range res.Info {
 		f.m.info.WithLabelValues(api, k).Add(float64(v))
 	}
@@ -527,17 +538,90 @@ func (f *Fuzzer) record(api string, rep *Report) {
 		f.m.cases.WithLabelValues(api, "ok").Inc()
 		return
 	}
-	f.m.cases.WithLabelValues(api, "mismatch").Inc()
+	result, counter, lvl, msg := "mismatch", f.m.mismatches, level.Warn(f.logger), "mismatch"
+	if rep.Transient {
+		result, counter, lvl, msg = "mismatch_transient", f.m.transient, level.Info(f.logger), "transient mismatch (recheck clean)"
+	}
+	f.m.cases.WithLabelValues(api, result).Inc()
+	for k, v := range res.Mismatches {
+		counter.WithLabelValues(api, k).Add(float64(v))
+	}
 	rep.API, rep.Time = api, time.Now()
 	f.addReport(*rep)
-	kv := []any{"msg", "mismatch", "api", api, "request", rep.Request, "mismatches", fmt.Sprint(res.Mismatches)}
+	kv := []any{"msg", msg, "api", api, "request", rep.Request, "mismatches", fmt.Sprint(res.Mismatches)}
 	if len(res.Examples) > 0 {
 		kv = append(kv, "example", fmt.Sprintf("%s %s: %s", res.Examples[0].Kind, res.Examples[0].Series, res.Examples[0].Detail))
 	}
 	if rep.Error != "" {
 		kv = append(kv, "bridge_error", rep.Error)
 	}
-	level.Warn(f.logger).Log(kv...)
+	lvl.Log(kv...)
+}
+
+// outcome of running one request (with all its shards) against both sides.
+type outcome struct {
+	result      *Result
+	refErr      string // the reference failed: nothing to compare
+	unavailable string // VictoriaMetrics was unavailable: nothing to compare
+	bridgeErr   string
+}
+
+// finish records a case; a case with differences is first run again (again)
+// after the recheck delay to tell transient from persistent differences.
+func (f *Fuzzer) finish(ctx context.Context, api string, rep *Report, o outcome, again func() outcome) *Report {
+	switch {
+	case o.refErr != "":
+		rep.RefError = o.refErr
+		f.record(api, rep)
+		return rep
+	case o.unavailable != "":
+		rep.Error = o.unavailable
+		return f.unavailable(api, rep)
+	}
+	rep.Result, rep.Error = o.result, o.bridgeErr
+	if !rep.Result.OK() && f.opts.RecheckDelay > 0 {
+		sleep(ctx, f.opts.RecheckDelay)
+		if r := again(); r.refErr == "" && r.unavailable == "" {
+			rep.Recheck, rep.Transient = r.result, r.result.OK()
+		}
+	}
+	f.record(api, rep)
+	return rep
+}
+
+// Replay runs a reported case (Report.API and Report.Raw, e.g. from the
+// /mismatches page) again and returns the comparison.
+func (f *Fuzzer) Replay(ctx context.Context, rep Report) (*Result, error) {
+	var o outcome
+	switch {
+	case strings.HasPrefix(rep.API, "series"):
+		req := &thanospb.SeriesRequest{}
+		if err := protojson.Unmarshal([]byte(rep.Raw), req); err != nil {
+			return nil, err
+		}
+		o = f.runSeries(ctx, req, false)
+	case rep.API == "label_names":
+		req := &thanospb.LabelNamesRequest{}
+		if err := protojson.Unmarshal([]byte(rep.Raw), req); err != nil {
+			return nil, err
+		}
+		o = f.runLabelNames(ctx, req)
+	case rep.API == "label_values":
+		req := &thanospb.LabelValuesRequest{}
+		if err := protojson.Unmarshal([]byte(rep.Raw), req); err != nil {
+			return nil, err
+		}
+		o = f.runLabelValues(ctx, req)
+	default:
+		return nil, fmt.Errorf("unknown api %q", rep.API)
+	}
+	switch {
+	case o.refErr != "":
+		return nil, fmt.Errorf("reference: %s", o.refErr)
+	case o.unavailable != "":
+		return nil, fmt.Errorf("VictoriaMetrics unavailable: %s", o.unavailable)
+	}
+	return o.result, nil
 }
 
 // Case runs one random case and returns its report (nil if skipped).
@@ -715,8 +799,13 @@ func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 	}
 	rep := &Report{Request: desc, Raw: rawJSON(req)}
 
-	// One request per shard (all shards at once for the bridge half of the
-	// time: they then share one VictoriaMetrics export).
+	concurrent := req.ShardInfo != nil && f.chance(0.5)
+	return f.finish(ctx, api, rep, f.runSeries(ctx, req, concurrent), func() outcome { return f.runSeries(ctx, req, concurrent) })
+}
+
+// runSeries runs a Series request on both sides, one request per shard (all
+// shards at once for the bridge if concurrent: they then share one export).
+func (f *Fuzzer) runSeries(ctx context.Context, req *thanospb.SeriesRequest, concurrent bool) outcome {
 	reqs := []*thanospb.SeriesRequest{req}
 	if si := req.ShardInfo; si != nil {
 		reqs = nil
@@ -726,19 +815,22 @@ func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 			reqs = append(reqs, r)
 		}
 	}
+	// The reference is always asked without limit (see compareLimited).
 	refSets := make([]*seriesSet, len(reqs))
 	for i, r := range reqs {
+		if r.Limit > 0 {
+			r = proto.Clone(r).(*thanospb.SeriesRequest)
+			r.Limit = 0
+		}
 		set, err := f.series(ctx, "reference", f.ref, r)
 		if err != nil {
-			rep.RefError = err.Error()
-			f.record(api, rep)
-			return rep
+			return outcome{refErr: err.Error()}
 		}
 		refSets[i] = set
 	}
 	candSets := make([]*seriesSet, len(reqs))
 	candErrs := make([]error, len(reqs))
-	if len(reqs) > 1 && f.chance(0.5) {
+	if len(reqs) > 1 && concurrent {
 		var wg sync.WaitGroup
 		for i, r := range reqs {
 			wg.Go(func() { candSets[i], candErrs[i] = f.series(ctx, "bridge", f.cand, r) })
@@ -749,47 +841,23 @@ func (f *Fuzzer) seriesCase(ctx context.Context, cov []interval) *Report {
 			candSets[i], candErrs[i] = f.series(ctx, "bridge", f.cand, r)
 		}
 	}
-	res := newResult()
+	o := outcome{result: newResult()}
 	for i := range reqs {
 		if candErrs[i] != nil {
-			rep.Error = candErrs[i].Error()
 			if unavailable(candErrs[i]) {
-				return f.unavailable(api, rep)
+				return outcome{unavailable: candErrs[i].Error()}
 			}
-			res.mismatch(KindErrorBridge, "", 1, "%v", candErrs[i])
+			o.bridgeErr = candErrs[i].Error()
+			o.result.mismatch(KindErrorBridge, "", 1, "%v", candErrs[i])
 			continue
 		}
-		res.merge(compareSeries(refSets[i], candSets[i], req.SkipChunks, int(req.Limit)))
+		if req.Limit > 0 {
+			o.result.merge(compareLimited(refSets[i], candSets[i], req.SkipChunks, int(req.Limit)))
+		} else {
+			o.result.merge(compareSeries(refSets[i], candSets[i], req.SkipChunks))
+		}
 	}
-	if res.Mismatches[KindLimit] > 0 {
-		f.unlimited(ctx, req, res)
-	}
-	rep.Result = res
-	f.record(api, rep)
-	return rep
-}
-
-// unlimited explains a limit mismatch: the same request without limit (and
-// shards) is compared fully. If the series sets agree, only the choice of the
-// first series differs (e.g. Store Gateway's order), an expected difference.
-func (f *Fuzzer) unlimited(ctx context.Context, req *thanospb.SeriesRequest, res *Result) {
-	full := proto.Clone(req).(*thanospb.SeriesRequest)
-	full.Limit, full.ShardInfo = 0, nil
-	ref, err := f.series(ctx, "reference", f.ref, full)
-	if err != nil {
-		return
-	}
-	cand, err := f.series(ctx, "bridge", f.cand, full)
-	if err != nil {
-		return
-	}
-	u := compareSeries(ref, cand, full.GetSkipChunks(), 0)
-	u.Series, u.Samples = 0, 0
-	if u.OK() {
-		res.info("limit_order", res.Mismatches[KindLimit])
-		delete(res.Mismatches, KindLimit)
-	}
-	res.merge(u)
+	return o
 }
 
 func (f *Fuzzer) labelNamesCase(ctx context.Context, cov []interval) *Report {
@@ -812,16 +880,19 @@ func (f *Fuzzer) labelNamesCase(ctx context.Context, cov []interval) *Report {
 	}
 	rep := &Report{Raw: rawJSON(req), Request: fmt.Sprintf("%s %s without=%v limit=%d", describeMatchers(req.Matchers),
 		describeRange(req.Start, req.End), req.WithoutReplicaLabels, req.Limit)}
+	return f.finish(ctx, api, rep, f.runLabelNames(ctx, req), func() outcome { return f.runLabelNames(ctx, req) })
+}
+
+func (f *Fuzzer) runLabelNames(ctx context.Context, req *thanospb.LabelNamesRequest) outcome {
 	var refResp, candResp *thanospb.LabelNamesResponse
+	var err error
 	if err := f.timed("reference", func() error {
 		ctx, cancel := context.WithTimeout(ctx, f.opts.Timeout)
 		defer cancel()
 		refResp, err = f.ref.LabelNames(ctx, req)
 		return err
 	}); err != nil {
-		rep.RefError = err.Error()
-		f.record(api, rep)
-		return rep
+		return outcome{refErr: err.Error()}
 	}
 	err = f.timed("bridge", func() error {
 		ctx, cancel := context.WithTimeout(ctx, f.opts.Timeout)
@@ -829,19 +900,19 @@ func (f *Fuzzer) labelNamesCase(ctx context.Context, cov []interval) *Report {
 		candResp, err = f.cand.LabelNames(ctx, req)
 		return err
 	})
+	return f.stringsOutcome(err, func() *Result { return compareStrings(refResp.GetNames(), candResp.GetNames(), int(req.Limit)) })
+}
+
+func (f *Fuzzer) stringsOutcome(err error, compare func() *Result) outcome {
 	switch {
 	case unavailable(err):
-		rep.Error = err.Error()
-		return f.unavailable(api, rep)
+		return outcome{unavailable: err.Error()}
 	case err != nil:
-		rep.Error = err.Error()
-		rep.Result = newResult()
-		rep.Result.mismatch(KindErrorBridge, "", 1, "%v", err)
-	default:
-		rep.Result = compareStrings(refResp.GetNames(), candResp.GetNames(), int(req.Limit))
+		o := outcome{result: newResult(), bridgeErr: err.Error()}
+		o.result.mismatch(KindErrorBridge, "", 1, "%v", err)
+		return o
 	}
-	f.record(api, rep)
-	return rep
+	return outcome{result: compare()}
 }
 
 func (f *Fuzzer) labelValuesCase(ctx context.Context, cov []interval) *Report {
@@ -876,16 +947,19 @@ func (f *Fuzzer) labelValuesCase(ctx context.Context, cov []interval) *Report {
 	}
 	rep := &Report{Raw: rawJSON(req), Request: fmt.Sprintf("label=%s %s %s without=%v limit=%d", req.Label, describeMatchers(req.Matchers),
 		describeRange(req.Start, req.End), req.WithoutReplicaLabels, req.Limit)}
+	return f.finish(ctx, api, rep, f.runLabelValues(ctx, req), func() outcome { return f.runLabelValues(ctx, req) })
+}
+
+func (f *Fuzzer) runLabelValues(ctx context.Context, req *thanospb.LabelValuesRequest) outcome {
 	var refResp, candResp *thanospb.LabelValuesResponse
+	var err error
 	if err := f.timed("reference", func() error {
 		ctx, cancel := context.WithTimeout(ctx, f.opts.Timeout)
 		defer cancel()
 		refResp, err = f.ref.LabelValues(ctx, req)
 		return err
 	}); err != nil {
-		rep.RefError = err.Error()
-		f.record(api, rep)
-		return rep
+		return outcome{refErr: err.Error()}
 	}
 	err = f.timed("bridge", func() error {
 		ctx, cancel := context.WithTimeout(ctx, f.opts.Timeout)
@@ -893,17 +967,5 @@ func (f *Fuzzer) labelValuesCase(ctx context.Context, cov []interval) *Report {
 		candResp, err = f.cand.LabelValues(ctx, req)
 		return err
 	})
-	switch {
-	case unavailable(err):
-		rep.Error = err.Error()
-		return f.unavailable(api, rep)
-	case err != nil:
-		rep.Error = err.Error()
-		rep.Result = newResult()
-		rep.Result.mismatch(KindErrorBridge, "", 1, "%v", err)
-	default:
-		rep.Result = compareStrings(refResp.GetValues(), candResp.GetValues(), int(req.Limit))
-	}
-	f.record(api, rep)
-	return rep
+	return f.stringsOutcome(err, func() *Result { return compareStrings(refResp.GetValues(), candResp.GetValues(), int(req.Limit)) })
 }

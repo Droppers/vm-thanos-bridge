@@ -50,6 +50,8 @@ func cmdVerify(args []string) error {
 		maxAge      = fs.Duration("fuzz.max-age", 40*time.Hour, "never request older data (stay inside VictoriaMetrics' retention)")
 		timeout     = fs.Duration("fuzz.timeout", 2*time.Minute, "timeout per request")
 		seed        = fs.Int64("fuzz.seed", 0, "random seed (0 = time based)")
+		recheck     = fs.Duration("fuzz.recheck-delay", 30*time.Second, "run cases with differences again after this delay to tell transient from persistent ones (negative disables)")
+		replay      = fs.String("replay", "", "replay the cases in this file (JSON from the /mismatches page) once, print the results and exit")
 		tmpDir      = fs.String("tmp-dir", os.TempDir()+"/vmverify", "spill dir of the in-process bridge")
 
 		queryURL      = fs.String("query.url", "", "Thanos Query of the stack under test (empty disables the query checks)")
@@ -103,7 +105,7 @@ func cmdVerify(args []string) error {
 		defer conn.Close()
 		fz := verify.NewFuzzer(thanospb.NewStoreClient(conn), thanospb.NewInfoClient(conn), nil, verify.FuzzOptions{
 			ExternalLabels: ext, MaxSeries: *maxSeries, MaxSamples: *maxSamples, MaxAge: *maxAge, ChunkWindow: *chunkWindow,
-			Timeout: *timeout, Seed: *seed,
+			Timeout: *timeout, Seed: *seed, RecheckDelay: *recheck,
 		}, log.With(logger, "component", "fuzzer"), reg)
 
 		// The bridge code under test, in-process: serves the full retention and cuts
@@ -128,6 +130,9 @@ func cmdVerify(args []string) error {
 		}
 		defer bconn.Close()
 		fz.SetCandidate(thanospb.NewStoreClient(bconn))
+		if *replay != "" {
+			return replayReports(ctx, fz, *replay)
+		}
 		mux.HandleFunc("/mismatches", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, fz.Reports()) })
 		go fz.Run(ctx, *fuzzPause)
 		started++
@@ -172,4 +177,41 @@ func cmdVerify(args []string) error {
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	return hsrv.Shutdown(sctx)
+}
+
+// replayReports runs the cases of a /mismatches dump again and prints the results.
+func replayReports(ctx context.Context, fz *verify.Fuzzer, file string) error {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	var reports []verify.Report
+	if err := json.Unmarshal(b, &reports); err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if err := fz.RefreshCoverage(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err)
+	}
+	clean := 0
+	for _, r := range reports {
+		if r.Result == nil {
+			r.Result = &verify.Result{}
+		}
+		res, err := fz.Replay(ctx, r)
+		switch {
+		case err != nil:
+			fmt.Printf("ERROR     %s %s %s: %v\n", r.Time.Format(time.RFC3339), r.API, r.Request, err)
+		case res.OK():
+			clean++
+			fmt.Printf("CLEAN     %s %s %s (was %v)\n", r.Time.Format(time.RFC3339), r.API, r.Request, r.Result.Mismatches)
+		default:
+			ex := ""
+			if len(res.Examples) > 0 {
+				ex = fmt.Sprintf(" e.g. %s %s: %s", res.Examples[0].Kind, res.Examples[0].Series, res.Examples[0].Detail)
+			}
+			fmt.Printf("DIFFERS   %s %s %s: %v (was %v)%s\n", r.Time.Format(time.RFC3339), r.API, r.Request, res.Mismatches, r.Result.Mismatches, ex)
+		}
+	}
+	fmt.Printf("%d of %d cases clean now\n", clean, len(reports))
+	return nil
 }

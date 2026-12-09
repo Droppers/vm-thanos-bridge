@@ -41,7 +41,6 @@ const (
 	InfoExtraSkipChunks = "skipchunks_extra_series" // VictoriaMetrics' series index has day granularity
 	InfoExtraLabels     = "labels_extra"            // same for label names/values
 	InfoStoreUnsorted   = "store_unsorted"          // Store Gateway's order after adding external labels
-	InfoLimitOther      = "limit_other_series"      // a limited result picked other series
 	InfoEmptySeries     = "series_without_samples"  // chunks overlap the range, no sample inside it
 	// VictoriaMetrics stores values as decimal mantissa + exponent shared per storage block;
 	// background merges can change the exponent and thereby the float64 by an ULP or two.
@@ -55,6 +54,7 @@ const (
 	// of a block's series (its deduplicator only merges adjacent ones); Thanos Query
 	// re-sorts and merges them. Its limit then counts responses, not series.
 	InfoStoreDuplicates = "store_duplicate_series"
+	InfoLimitOther      = "limit_other_series" // available series a limited response left out
 )
 
 // withinPrecision reports whether two values agree within VictoriaMetrics'
@@ -287,80 +287,97 @@ func (r *Result) merge(o *Result) {
 }
 
 // compareSeries compares a Series() response of the bridge (cand) with the
-// reference's (ref). limit is the request's series limit (0 = none).
-func compareSeries(ref, cand *seriesSet, skipChunks bool, limit int) *Result {
+// reference's (ref) for the same request without limit.
+func compareSeries(ref, cand *seriesSet, skipChunks bool) *Result {
 	r := newResult()
-	r.mismatch(KindUnsorted, "", cand.unsorted, "%d series out of order", cand.unsorted)
-	r.mismatch(KindDuplicate, "", cand.dups, "%d series sent more than once", cand.dups)
-	r.mismatch(KindBadHash, "", cand.badHash+ref.badHash, "bridge %d, reference %d", cand.badHash, ref.badHash)
-	r.info(InfoStoreUnsorted, ref.unsorted)
-	r.info(InfoStoreDuplicates, ref.dups)
-	r.info(InfoEmptySeries, ref.empty+cand.empty)
-
-	if limit > 0 {
-		// Both return the first series of their own order, which may differ
-		// (Store Gateway's order after adding external labels; VictoriaMetrics'
-		// day-granular index for SkipChunks): only the count is strict.
-		nr, nc := len(ref.series), len(cand.series)
-		bad := nc > limit
-		switch {
-		case skipChunks:
-			bad = bad || nc < min(nr, limit)
-		case ref.dups > 0: // the reference's limit counted duplicates
-			bad = bad || nc < nr
-		default:
-			bad = bad || nc != nr
-		}
-		if bad {
-			r.mismatch(KindLimit, "", 1, "limit %d: bridge returned %d series, reference %d", limit, nc, nr)
-		}
-	}
-
+	checkResponse(r, ref, cand)
 	for _, key := range ref.order {
 		rs := ref.series[key]
 		cs, ok := cand.series[key]
 		if !ok {
-			if limit > 0 {
-				r.info(InfoLimitOther, 1)
-				continue
-			}
 			r.mismatch(KindMissingInBridge, key, 1, "%d samples in the reference", len(rs.samples))
 			continue
 		}
 		r.Series++
-		if skipChunks {
-			continue
-		}
-		r.mismatch(KindConflict, key, rs.conflicts, "reference has %d timestamps with two values", rs.conflicts)
-		r.mismatch(KindConflict, key, cs.conflicts, "bridge has %d timestamps with two values", cs.conflicts)
-		d := compareSamples(rs.samples, cs.samples)
-		r.Samples += len(rs.samples)
-		r.mismatch(KindStoreOnly, key, d.storeOnly, "%d samples only in the reference, first difference %s", d.storeOnly, d.first)
-		r.mismatch(KindBridgeOnly, key, d.bridgeOnly, "%d samples only in the bridge, first difference %s", d.bridgeOnly, d.first)
-		r.mismatch(KindValueDiffers, key, d.differs, "%d samples differ, first difference %s", d.differs, d.first)
-		r.info(InfoValueULP, d.ulp)
-		r.info(InfoValuePrecision, d.precision)
-		if d.storeOnly+d.bridgeOnly+d.differs == 0 {
-			bounds, values, ulp := compareChunks(rs.chunks, cs.chunks)
-			r.mismatch(KindChunksBounds, key, bounds, "%d of %d chunks in range start/end elsewhere (bridge %d chunks)", bounds, len(rs.chunks), len(cs.chunks))
-			r.mismatch(KindChunksDiffer, key, values, "%d of %d chunks have the same bounds but other samples outside the range", values, len(rs.chunks))
-			r.info(InfoChunksULP, ulp)
+		if !skipChunks {
+			compareSeriesData(r, key, rs, cs)
 		}
 	}
 	for _, key := range cand.order {
 		if _, ok := ref.series[key]; ok {
 			continue
 		}
-		switch {
-		case limit > 0:
-			r.info(InfoLimitOther, 1)
-		case skipChunks:
+		if skipChunks {
 			r.info(InfoExtraSkipChunks, 1)
-		default:
+		} else {
 			r.mismatch(KindExtraInBridge, key, 1, "%d samples in the bridge", len(cand.series[key].samples))
 		}
 	}
 	return r
+}
+
+// compareLimited compares the bridge's response to a request with a limit (cand)
+// with the reference's complete response to the same request without limit
+// (refFull): every returned series must be in the reference with the same data,
+// and the bridge must return min(limit, available) series. Store Gateway's own
+// limited responses can't be compared: it applies the limit per block before
+// merging blocks, so a series it returns can lack the samples of blocks where it
+// was not among the first ones.
+func compareLimited(refFull, cand *seriesSet, skipChunks bool, limit int) *Result {
+	r := newResult()
+	checkResponse(r, refFull, cand)
+	// Series with chunks in the range but no sample inside it were dropped from
+	// both sets (series_without_samples); the bridge's limit counts them.
+	returned, available := len(cand.series)+cand.empty, len(refFull.series)+refFull.empty
+	if returned > limit || returned < min(limit, available) {
+		r.mismatch(KindLimit, "", 1, "limit %d: bridge returned %d series, %d available", limit, returned, available)
+	}
+	for _, key := range cand.order {
+		cs := cand.series[key]
+		rs, ok := refFull.series[key]
+		switch {
+		case !ok && skipChunks:
+			r.info(InfoExtraSkipChunks, 1)
+		case !ok:
+			r.mismatch(KindExtraInBridge, key, 1, "%d samples in the bridge", len(cs.samples))
+		default:
+			r.Series++
+			if !skipChunks {
+				compareSeriesData(r, key, rs, cs)
+			}
+		}
+	}
+	r.info(InfoLimitOther, len(refFull.series)-r.Series) // left out by the limit
+	return r
+}
+
+// checkResponse checks properties of the bridge's response itself.
+func checkResponse(r *Result, ref, cand *seriesSet) {
+	r.mismatch(KindUnsorted, "", cand.unsorted, "%d series out of order", cand.unsorted)
+	r.mismatch(KindDuplicate, "", cand.dups, "%d series sent more than once", cand.dups)
+	r.mismatch(KindBadHash, "", cand.badHash+ref.badHash, "bridge %d, reference %d", cand.badHash, ref.badHash)
+	r.info(InfoStoreUnsorted, ref.unsorted)
+	r.info(InfoStoreDuplicates, ref.dups)
+	r.info(InfoEmptySeries, ref.empty+cand.empty)
+}
+
+// compareSeriesData compares the samples and chunks of one series.
+func compareSeriesData(r *Result, key string, rs, cs *decodedSeries) {
+	r.mismatch(KindConflict, key, rs.conflicts, "reference has %d timestamps with two values", rs.conflicts)
+	r.mismatch(KindConflict, key, cs.conflicts, "bridge has %d timestamps with two values", cs.conflicts)
+	d := compareSamples(rs.samples, cs.samples)
+	r.Samples += len(rs.samples)
+	r.mismatch(KindStoreOnly, key, d.storeOnly, "%d samples only in the reference, first difference %s", d.storeOnly, d.first)
+	r.mismatch(KindBridgeOnly, key, d.bridgeOnly, "%d samples only in the bridge, first difference %s", d.bridgeOnly, d.first)
+	r.mismatch(KindValueDiffers, key, d.differs, "%d samples differ, first difference %s", d.differs, d.first)
+	r.info(InfoValueULP, d.ulp)
+	r.info(InfoValuePrecision, d.precision)
+	if d.storeOnly+d.bridgeOnly+d.differs == 0 {
+		bounds, values, ulp := compareChunks(rs.chunks, cs.chunks)
+		r.mismatch(KindChunksBounds, key, bounds, "%d of %d chunks in range start/end elsewhere (bridge %d chunks)", bounds, len(rs.chunks), len(cs.chunks))
+		r.mismatch(KindChunksDiffer, key, values, "%d of %d chunks have the same bounds but other samples outside the range", values, len(rs.chunks))
+		r.info(InfoChunksULP, ulp)
+	}
 }
 
 type sampleDiff struct {
