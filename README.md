@@ -98,10 +98,11 @@ The StoreAPI is implemented on top of VictoriaMetrics' HTTP API:
 * Both exports stream storage blocks, so a series arrives in several fragments, mostly right after
   each other. The bridge joins them before encoding (`--shipper.coalesce-samples`); fragments that
   arrive later are merged in the sort below. The block is the same either way.
-* Blocks are built in a streaming fashion with memory bounded by `shipper.run-buffer-mb`,
-  independent of the number of series: chunks are written to disk as they arrive, and
-  `(labels, chunk refs)` records are sorted in spill runs and k-way merged into the index.
-  Large instances export each window in several requests, split by metric name.
+* Blocks are built in a streaming fashion: chunks are encoded as series arrive, buffered up to
+  `--shipper.run-buffer-mb`, sorted by labels and spilled to disk in runs, which are k-way merged
+  into the block's chunk files and index. Memory doesn't grow with the number of samples (see
+  [Memory](#memory)). Large instances export each window in several requests, split by metric name
+  (about `--shipper.series-per-shard` series each).
 * Each block carries a `meta.json` with the Thanos section (external labels, resolution 0,
   source `vm-bridge`). Files are uploaded chunks first and `meta.json` last, so Thanos never treats
   a partially uploaded block as complete.
@@ -400,25 +401,40 @@ request keeps its own sort buffer, sample limit and cancellation.
 
 ### Memory
 
-A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all series in memory. Window
-exports therefore stream storage blocks (the native export, or `reduce_mem_usage` JSON exports;
-fragments of a series are joined by the block builder) and are split by metric name on large
-instances. Series()
-uses plain exports for exact metric-name selectors (fewer fragments) and `reduce_mem_usage` for
-broad selectors.
+**Bridge.** Samples take a bounded amount of memory: joining a series' fragments keeps up to
+`--shipper.coalesce-samples` samples (about 64 MiB), and the sort buffers `--shipper.run-buffer-mb`
+(64 MiB) before spilling a run to disk. What grows with the instance is the index: its symbols and
+postings grow with label cardinality, not with the number of samples. RSS above the heap is mostly
+the index writer's memory-mapped output file (reclaimable page cache).
 
-Block building, bridge only, on a laptop with synthetic data of realistic label cardinality and
-`GOMEMLIMIT=400MiB`, measured with JSON exports before fragments were joined during the export
-(joining keeps up to `--shipper.coalesce-samples` samples, about 64 MiB by default):
+**VictoriaMetrics.** A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all
+series in memory. Window exports therefore stream storage blocks (the native export, or
+`reduce_mem_usage` JSON exports as the fallback) and are split by metric name on large instances.
+Series() uses plain JSON exports for exact metric-name selectors (fewer fragments) and
+`reduce_mem_usage` for broad selectors.
 
-| Series | Samples per 2h window | Export | Build time | Bridge heap peak | Bridge max RSS | vmsingle peak during export |
-|---|---|---|---|---|---|---|
-| 1.5M | 360M | 1 request | 56 s | 138 MiB | 232 MiB | — |
-| 5M | 1.2B | 1 request, `reduce_mem_usage` | 264 s | 140 MiB | 540 MiB | 1.43 GiB |
-| 10M | 1.2B (60s interval) | 10 requests | 676 s | 254 MiB | 792 MiB | 2.19 GiB |
+Block builds with the default settings (`build-block` with the shipper's automatic export split),
+`GOMEMLIMIT=400MiB`, and vmsingle v1.157.0 on the same machine (Apple M1 Pro, 10 cores, 32 GB).
+The data is synthetic and Kubernetes-like (`cmd/loadgen`), imported one 2h window at a time. Each
+value is from a single run, measured after VictoriaMetrics had already exported one window since
+it started (see the first note below). The JSON export is the fallback:
 
-RSS above the heap is mostly the index writer's memory-mapped output file (reclaimable page cache).
-Bridge memory grows with label cardinality (index symbols and postings), not with sample count.
+| Series | Samples per 2h window | Export requests | Build time (native / JSON) | Bridge CPU (native / JSON) | Bridge heap peak | Bridge max RSS | VictoriaMetrics CPU (native / JSON) | vmsingle peak RSS (native / JSON) |
+|---|---|---|---|---|---|---|---|---|
+| 1.5M | 360M (30s interval) | 2 | 17 s / 31 s | 16 s / 29 s | 170 MiB | 310 MiB | 5 s / 38 s | 1.9 / 2.0 GiB |
+| 5M | 1.2B (30s interval) | 5 | 56 s / 113 s | 48 s / 99 s | 180 MiB | 515 MiB | 26 s / 125 s | 2.2 / 1.6 GiB |
+| 10M | 1.2B (60s interval) | 10 | 95 s / 133 s | 66 s / 117 s | 260 MiB | 865 MiB | 81 s / 158 s | 4.4 / 2.5 GiB |
+
+* **First export after VictoriaMetrics starts.** The first native export is slower while
+  VictoriaMetrics warms up: 164 s instead of 95 s for 10M series (VictoriaMetrics CPU 182 s instead
+  of 81 s), 68 s instead of 56 s for 5M. Later windows are not affected.
+* **vmsingle RSS** includes its caches, which VictoriaMetrics sizes from the available memory (up to
+  60% of RAM by default, of 32 GB here). It shows what vmsingle used with plenty of memory, not what
+  it needs.
+* **Storage blocks spanning several windows.** The native export sends VictoriaMetrics' storage
+  blocks whole, and the bridge drops the samples outside the window. When blocks span several
+  windows (for example after importing hours of data at once), the bridge decodes more: with blocks
+  spanning three windows, the 5M build took 82 s instead of 56 s.
 
 ## Compatibility
 
