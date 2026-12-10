@@ -1,21 +1,16 @@
-package blockbuilder
+package extsort
 
 import (
 	"github.com/prometheus/prometheus/model/labels"
-
-	"github.com/Droppers/vm-thanos-bridge/pkg/extsort"
 )
 
 const (
-	// DefaultCoalesceSamples is the default sample budget of the coalescer
-	// (16 bytes per sample: 32 MiB).
-	DefaultCoalesceSamples = 2 << 20
 	// Evicted entries are reused; keep a few, without large buffers.
 	coalesceFree      = 1024
 	coalesceFreeLimit = 4096 // samples
 )
 
-// coalescer joins the fragments of a series before they are encoded.
+// Coalescer joins the fragments of a series before they are encoded.
 //
 // VictoriaMetrics reads the storage blocks of a series one after another and
 // hands them to its export workers (one per CPU), which write in 1 MiB
@@ -27,7 +22,7 @@ const (
 // once and need no merge in the external sort. Fragments arriving after their
 // series was passed on are merged there, as before; a larger budget catches
 // more of them when VictoriaMetrics has many CPUs.
-type coalescer struct {
+type Coalescer struct {
 	maxSamples int
 	maxSeries  int
 	emit       func(labels.Labels, []int64, []float64) error
@@ -48,12 +43,14 @@ type pendingSeries struct {
 	vs   []float64
 }
 
-func newCoalescer(maxSamples int, emit func(labels.Labels, []int64, []float64) error) *coalescer {
-	return &coalescer{maxSamples: maxSamples, maxSeries: max(maxSamples/128, 1), emit: emit, byHash: map[uint64][]*pendingSeries{}}
+// NewCoalescer passes joined series (sorted, duplicate timestamps resolved) to
+// emit, keeping at most maxSamples samples pending.
+func NewCoalescer(maxSamples int, emit func(labels.Labels, []int64, []float64) error) *Coalescer {
+	return &Coalescer{maxSamples: maxSamples, maxSeries: max(maxSamples/128, 1), emit: emit, byHash: map[uint64][]*pendingSeries{}}
 }
 
-// add takes a fragment (the slices are copied, lbls is retained).
-func (c *coalescer) add(lbls labels.Labels, ts []int64, vs []float64) error {
+// Add takes a fragment (the slices are copied, lbls is retained).
+func (c *Coalescer) Add(lbls labels.Labels, ts []int64, vs []float64) error {
 	h := lbls.Hash()
 	for _, p := range c.byHash[h] {
 		if labels.Equal(p.lbls, lbls) {
@@ -79,12 +76,12 @@ func (c *coalescer) add(lbls labels.Labels, ts []int64, vs []float64) error {
 	return c.evict(c.maxSamples, c.maxSeries)
 }
 
-// flush passes on every pending series.
-func (c *coalescer) flush() error { return c.evict(-1, 0) }
+// Flush passes on every pending series.
+func (c *Coalescer) Flush() error { return c.evict(-1, 0) }
 
 // evict passes on the oldest series until at most maxSamples samples in at
 // most maxSeries series are pending.
-func (c *coalescer) evict(maxSamples, maxSeries int) error {
+func (c *Coalescer) evict(maxSamples, maxSeries int) error {
 	for (c.samples > maxSamples || len(c.queue)-c.head > maxSeries) && c.head < len(c.queue) {
 		p := c.queue[c.head]
 		c.queue[c.head] = nil
@@ -101,8 +98,8 @@ func (c *coalescer) evict(maxSamples, maxSeries int) error {
 		}
 		c.samples -= len(p.ts)
 		ts, vs := p.ts, p.vs
-		if !extsort.SortedUnique(ts) {
-			ts, vs = extsort.SortSamples(ts, vs)
+		if !SortedUnique(ts) {
+			ts, vs = SortSamples(ts, vs)
 		}
 		if err := c.emit(p.lbls, ts, vs); err != nil {
 			return err

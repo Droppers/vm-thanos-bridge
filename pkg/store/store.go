@@ -6,7 +6,9 @@
 package store
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -70,11 +72,23 @@ type Options struct {
 	TmpDir string
 	// SortBufferBytes is the in-memory budget per Series() call before spilling.
 	SortBufferBytes int
-	// ExportReduceMem forces reduce_mem_usage exports for every Series() call.
-	// By default only broad selectors (no exact __name__) use it: it keeps VM's
-	// memory flat, but live data then arrives in ~6x more fragments.
+	// ExportFormat for Series() (default native). The native export sends
+	// VictoriaMetrics' storage blocks as stored: no JSON formatting on its side,
+	// no text parsing on ours. If it can't be decoded (or the endpoint is
+	// missing), the JSON export is used from then on.
+	ExportFormat vm.ExportFormat
+	// CoalesceSamples bounds the samples kept per Series() call to join a
+	// series' fragments before encoding (native exports; 0 = 256Ki, about
+	// 4 MiB; negative = off: fragments are merged by the sort instead).
+	CoalesceSamples int
+	// ExportReduceMem forces reduce_mem_usage exports for every JSON Series()
+	// call. By default only broad selectors (no exact __name__) use it: it keeps
+	// VM's memory flat, but live data then arrives in ~6x more fragments.
 	ExportReduceMem bool
 }
+
+// DefaultStoreCoalesceSamples is the default of Options.CoalesceSamples.
+const DefaultStoreCoalesceSamples = 256 << 10
 
 // Store serves recent data from VictoriaMetrics over the Thanos StoreAPI.
 type Store struct {
@@ -95,6 +109,9 @@ type Store struct {
 	waiting   prometheus.Gauge
 	exports   prometheus.Counter
 	coalesced prometheus.Counter
+
+	nativeFailed    atomic.Bool // a native export could not be decoded; JSON is used since
+	nativeFallbacks prometheus.Counter
 
 	gmu    sync.Mutex
 	groups map[exportKey]*exportGroup
@@ -149,6 +166,10 @@ func New(c *vm.Client, opts Options, logger log.Logger, reg prometheus.Registere
 		}),
 		coalesced: f.NewCounter(prometheus.CounterOpts{
 			Name: "vmbridge_store_coalesced_requests_total", Help: "Series() calls served by the export of a sibling shard request.",
+		}),
+		nativeFallbacks: f.NewCounter(prometheus.CounterOpts{
+			Name: "vmbridge_store_native_export_fallbacks_total",
+			Help: "Series() exports switched to JSON because the native export could not be decoded (JSON is used from then on).",
 		}),
 		groups: map[exportKey]*exportGroup{},
 	}
@@ -624,25 +645,86 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 		}
 		return nil
 	}
+	encode := func(lbls labels.Labels, ts []int64, vs []float64) error {
+		out := withExternal(lbls, s.opts.ExternalLabels, without)
+		route(out, extsort.Record{
+			Labels: out,
+			Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow),
+		}, len(ts))
+		return nil
+	}
+	if s.exportFormat() == vm.FormatNative {
+		routed := false
+		err := s.fillNative(ctx, selector, mint, maxt, func(lbls labels.Labels, ts []int64, vs []float64) error {
+			routed = true
+			return encode(lbls, ts, vs)
+		})
+		if !errors.Is(err, vm.ErrNativeFormat) {
+			return unavailable(err)
+		}
+		if s.nativeFailed.CompareAndSwap(false, true) {
+			s.nativeFallbacks.Inc()
+			level.Warn(s.logger).Log("msg", "native export unusable, using the JSON export for Series() from now on", "err", err)
+		}
+		if routed { // the sinks already have part of the result: this request can't switch
+			return unavailable(err)
+		}
+	}
 	export := s.vm.Export // one line per series (VictoriaMetrics groups them in memory)
 	if s.opts.ExportReduceMem || !hasExactName(matchers) {
 		export = s.vm.ExportFragments // flat VM memory; fragments are merged by the sorter
 	}
-	err := export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
-		out := withExternal(vs.Labels, s.opts.ExternalLabels, without)
-		route(out, extsort.Record{
-			Labels: out,
-			Chunks: xorchunk.EncodeWindows(nil, vs.Timestamps, vs.Values, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow),
-		}, len(vs.Timestamps))
-		return nil
-	})
-	if err != nil {
-		if _, ok := status.FromError(err); ok {
-			return err
-		}
-		return status.Error(codes.Unavailable, err.Error())
+	return unavailable(export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
+		return encode(vs.Labels, vs.Timestamps, vs.Values)
+	}))
+}
+
+// fillNative reads [mint, maxt] (inclusive) with the native export. It sends
+// whole storage blocks, so samples outside the range are dropped here, and the
+// fragments of a series (one per block) are joined before encoding.
+func (s *Store) fillNative(ctx context.Context, selector string, mint, maxt int64, emit func(labels.Labels, []int64, []float64) error) error {
+	add := emit
+	var co *extsort.Coalescer
+	if n := cmp.Or(s.opts.CoalesceSamples, DefaultStoreCoalesceSamples); n > 0 {
+		co = extsort.NewCoalescer(n, emit)
+		add = co.Add
 	}
-	return nil
+	err := s.vm.ExportNative(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
+		// Decoded fragments are sorted and free of duplicate timestamps.
+		lo, _ := slices.BinarySearch(vs.Timestamps, mint)
+		hi, found := slices.BinarySearch(vs.Timestamps, maxt)
+		if found {
+			hi++
+		}
+		if lo >= hi {
+			return nil
+		}
+		return add(vs.Labels, vs.Timestamps[lo:hi], vs.Values[lo:hi])
+	})
+	if err == nil && co != nil {
+		err = co.Flush()
+	}
+	return err
+}
+
+// exportFormat is the configured format, or JSON after a native export failed.
+func (s *Store) exportFormat() vm.ExportFormat {
+	f := cmp.Or(s.opts.ExportFormat, vm.FormatNative)
+	if f == vm.FormatNative && s.nativeFailed.Load() {
+		return vm.FormatJSON
+	}
+	return f
+}
+
+// unavailable maps export errors to gRPC errors (sinks' own status errors pass).
+func unavailable(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Error(codes.Unavailable, err.Error())
 }
 
 // LabelNames implements StoreServer.

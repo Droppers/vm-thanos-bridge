@@ -73,9 +73,12 @@ before relying on it.
 The StoreAPI is implemented on top of VictoriaMetrics' HTTP API:
 
 * **Series**: label matchers become a VictoriaMetrics series selector; matchers on external labels
-  are evaluated locally. Samples are read from `/api/v1/export`, re-encoded into XOR chunks
-  (≤120 samples each), labelled with the external labels, and streamed in label order through an
-  external sort with a fixed memory budget that spills to disk. Staleness markers are preserved.
+  are evaluated locally. Samples are read with VictoriaMetrics' native export (see
+  [Shipping blocks](#shipping-blocks); `--store.export-format=json` uses `/api/v1/export`),
+  trimmed to the requested range, re-encoded into XOR chunks (≤120 samples each), labelled with
+  the external labels, and streamed in label order through an external sort with a fixed memory
+  budget that spills to disk. Staleness markers are preserved. Both formats return identical
+  chunks (tested against a real VictoriaMetrics, single-node and cluster).
 * **LabelNames / LabelValues**: `/api/v1/labels` and `/api/v1/label/<name>/values`, plus the
   external labels.
 * Supports response batching, `WithoutReplicaLabels`, `Limit`, and vertical query sharding
@@ -265,7 +268,8 @@ The bridge has no authentication of its own; protect it like a Thanos sidecar.
 | `--store.coalesce-wait` | `100ms` | How long the shards of a sharded query wait for each other to share one export |
 | `--store.sort-buffer-mb` | `64` | In-memory sort budget per Series() call before spilling |
 | `--store.tmp-dir` | `<shipper.dir>/store-tmp` | Spill directory for Series() sorting |
-| `--store.export-reduce-mem` | `false` | Always use `reduce_mem_usage` exports (by default only for selectors without an exact metric name) |
+| `--store.export-format` | `native` | `native` (`/api/v1/export/native`; falls back to `json` if it can't be decoded) or `json` (`/api/v1/export`) for Series() |
+| `--store.export-reduce-mem` | `false` | With `--store.export-format=json`: always use `reduce_mem_usage` exports (by default only for selectors without an exact metric name) |
 | `--shipper.dir` | `/data/vmbridge` | Block builds and shipper state; use a persistent volume |
 | `--shipper.block-duration` | `2h` | Window (block) size |
 | `--shipper.upload-delay` | `30m` | Wait after a window closes before building it |
@@ -331,6 +335,7 @@ The bridge has no authentication of its own; protect it like a Thanos sidecar.
 | `vmbridge_shipper_last_block_series`, `..._samples` | Size of the last uploaded block |
 | `vmbridge_shipper_upload_resumed_bytes_total` | Bytes not uploaded again because an interrupted earlier attempt of the same block had stored them |
 | `vmbridge_shipper_native_export_fallbacks_total` | Windows built again with the JSON export because the native export could not be decoded |
+| `vmbridge_store_native_export_fallbacks_total` | Series() switched to the JSON export because the native export could not be decoded |
 | `vmbridge_store_requests_total{method,result}` | StoreAPI requests |
 | `vmbridge_store_request_duration_seconds{method}` | StoreAPI latency |
 | `vmbridge_store_series_per_request`, `vmbridge_store_samples_per_request` | Series() result sizes |
@@ -410,8 +415,8 @@ the index writer's memory-mapped output file (reclaimable page cache).
 **VictoriaMetrics.** A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all
 series in memory. Window exports therefore stream storage blocks (the native export, or
 `reduce_mem_usage` JSON exports as the fallback) and are split by metric name on large instances.
-Series() uses plain JSON exports for exact metric-name selectors (fewer fragments) and
-`reduce_mem_usage` for broad selectors.
+Series() uses the native export as well; with `--store.export-format=json`, it uses plain JSON
+exports for exact metric-name selectors (fewer fragments) and `reduce_mem_usage` for broad ones.
 
 Block builds with the default settings (`build-block` with the shipper's automatic export split),
 `GOMEMLIMIT=400MiB`, and vmsingle v1.157.0 on the same machine (Apple M1 Pro, 10 cores, 32 GB).
@@ -454,8 +459,8 @@ VictoriaMetrics' Go packages:
 * **VictoriaMetrics:** `/api/v1/export` (JSON lines; `null` for staleness markers;
   `reduce_mem_usage`), `/api/v1/export/native` (the exception: VictoriaMetrics' storage block format,
   which it does not document and may change between releases; the decoding is ported from
-  VictoriaMetrics, checked in CI against several releases, and the shipper falls back to the JSON
-  export if it fails), `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`,
+  VictoriaMetrics, checked in CI against several releases, and the shipper and Series() fall back
+  to the JSON export if it fails), `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`,
   `/api/v1/label/<name>/values`, `/api/v1/targets`, `/api/v1/metadata` and `/health`; for the
   cluster, the same below `/select/<tenant>/prometheus`, `deny_partial_response` and `isPartial`;
   vmalert's `/api/v1/rules`.

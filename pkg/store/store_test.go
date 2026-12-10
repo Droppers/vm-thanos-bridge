@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/Droppers/vm-thanos-bridge/internal/nativetest"
 	"github.com/Droppers/vm-thanos-bridge/pkg/shard"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
@@ -36,6 +37,8 @@ type fakeVM struct {
 	labelVal string              // body for label values
 	names    []string            // label names (truncated to the limit like VictoriaMetrics)
 	delay    time.Duration       // per export line
+	native   http.HandlerFunc    // /api/v1/export/native (nil = 404, like a proxy that doesn't allow it)
+	nativeN  int                 // native export calls
 }
 
 func (f *fakeVM) exportCalls() int {
@@ -48,6 +51,16 @@ func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		switch r.URL.Path {
+		case "/api/v1/export/native":
+			f.mu.Lock()
+			f.nativeN++
+			h := f.native
+			f.mu.Unlock()
+			if h == nil {
+				http.NotFound(w, r)
+				return
+			}
+			h(w, r)
 		case "/api/v1/export":
 			f.mu.Lock()
 			f.exports = append(f.exports, map[string]string{"match": r.Form.Get("match[]"), "reduce": r.Form.Get("reduce_mem_usage")})
@@ -87,8 +100,9 @@ func setup(t *testing.T, f *fakeVM, sortBuffer int, mods ...func(*Options)) (tha
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The JSON export unless a test asks for native (the fake serves JSON lines).
 	opts := Options{ExternalLabels: labels.FromStrings("prometheus_replica", "vm-0"), Retention: 48 * time.Hour,
-		TmpDir: t.TempDir(), SortBufferBytes: sortBuffer, CoalesceWait: 20 * time.Millisecond}
+		TmpDir: t.TempDir(), SortBufferBytes: sortBuffer, CoalesceWait: 20 * time.Millisecond, ExportFormat: vm.FormatJSON}
 	for _, m := range mods {
 		m(&opts)
 	}
@@ -475,5 +489,125 @@ func TestSampleLimitPerShard(t *testing.T) {
 		if status.Code(err) != codes.ResourceExhausted {
 			t.Fatalf("shard %d: want ResourceExhausted, got %v", i, err)
 		}
+	}
+}
+
+// seriesDump renders a Series response with its chunks' bytes, for exact comparisons.
+func seriesDump(t *testing.T, sc thanospb.StoreClient, req *thanospb.SeriesRequest) string {
+	t.Helper()
+	stream, err := sc.Series(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := recv(t, stream)
+	var b strings.Builder
+	for _, s := range got {
+		b.WriteString(lstr(s))
+		for _, c := range s.GetChunks() {
+			fmt.Fprintf(&b, " [%d..%d %x]", c.GetMinTime(), c.GetMaxTime(), c.GetRaw().GetData())
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func TestSeriesNativeExport(t *testing.T) {
+	now := time.Now().UnixMilli() / 1000 * 1000
+	step := int64(15_000)
+	ts := func(from, n int64) []int64 {
+		var out []int64
+		for i := int64(0); i < n; i++ {
+			out = append(out, now-from+i*step)
+		}
+		return out
+	}
+	mant := func(n, base int64) []int64 {
+		var out []int64
+		for i := int64(0); i < n; i++ {
+			out = append(out, base+i*3)
+		}
+		return out
+	}
+	// "a" arrives as two storage blocks reaching outside the requested range on
+	// both sides; "b" as one block inside it.
+	a1, a2 := ts(600_000, 20), ts(300_000, 20)
+	blocks := []nativetest.Block{
+		{Name: "up", Labels: []string{"job", "a"}, Ts: a1, Mantissas: mant(20, 100)},
+		{Name: "up", Labels: []string{"job", "a"}, Ts: a2, Mantissas: mant(20, 160)},
+		{Name: "up", Labels: []string{"job", "b"}, Ts: ts(240_000, 4), Mantissas: mant(4, 7)},
+	}
+	mint, maxt := now-540_000, now-30_000
+	// The same samples as JSON, trimmed to [mint, maxt] like VictoriaMetrics does.
+	var lines []string
+	for _, job := range []string{"a", "b"} {
+		var tss, vals []string
+		for _, b := range blocks {
+			if b.Labels[1] != job {
+				continue
+			}
+			for i, t := range b.Ts {
+				if t >= mint && t <= maxt {
+					tss, vals = append(tss, strconv.FormatInt(t, 10)), append(vals, strconv.FormatInt(b.Mantissas[i], 10))
+				}
+			}
+		}
+		lines = append(lines, fmt.Sprintf(`{"metric":{"__name__":"up","job":%q},"values":[%s],"timestamps":[%s]}`, job, strings.Join(vals, ","), strings.Join(tss, ",")))
+	}
+	req := &thanospb.SeriesRequest{MinTime: mint, MaxTime: maxt, Matchers: []*thanospb.LabelMatcher{eq("__name__", "up")}}
+
+	native := &fakeVM{native: func(w http.ResponseWriter, _ *http.Request) { nativetest.Write(w, mint, maxt, blocks...) }}
+	scNative, _ := setup(t, native, 64<<20, func(o *Options) { o.ExportFormat = "" }) // default: native
+	gotNative := seriesDump(t, scNative, req)
+	if native.nativeN != 1 || native.exportCalls() != 0 {
+		t.Fatalf("want one native export and no JSON export, got %d and %d", native.nativeN, native.exportCalls())
+	}
+
+	scJSON, _ := setup(t, &fakeVM{series: lines}, 64<<20)
+	if gotJSON := seriesDump(t, scJSON, req); gotNative != gotJSON {
+		t.Fatalf("native and JSON exports must give identical series and chunks:\nnative:\n%s\njson:\n%s", gotNative, gotJSON)
+	}
+
+	// Trimmed to the range (inclusive) and the two fragments joined.
+	stream, err := scNative.Series(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := recv(t, stream)
+	var aTs []int64
+	for _, c := range got[0].GetChunks() {
+		tts, _, err := xorchunk.Decode(c.GetRaw().GetData(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aTs = append(aTs, tts...)
+	}
+	if len(got) != 2 || aTs[0] != mint || aTs[len(aTs)-1] != maxt || len(aTs) != int((maxt-mint)/step)+1 {
+		t.Fatalf("series a: %d samples from %d to %d, want %d..%d every %d", len(aTs), aTs[0], aTs[len(aTs)-1], mint, maxt, step)
+	}
+}
+
+func TestSeriesNativeFallsBackToJSON(t *testing.T) {
+	now := time.Now().UnixMilli()
+	lines := []string{line("up", "a", "", []int64{now - 60_000, now - 30_000})}
+	req := &thanospb.SeriesRequest{MinTime: now - 3600_000, MaxTime: now, Matchers: []*thanospb.LabelMatcher{eq("__name__", "up")}}
+	for name, native := range map[string]http.HandlerFunc{
+		"endpoint missing":    nil,
+		"not a native export": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "<html>proxy login</html>") },
+		// A complete response VictoriaMetrics would never send (a truncated one is
+		// a network error instead, retried with the native export).
+		"undecodable contents": func(w http.ResponseWriter, _ *http.Request) { nativetest.Write(w, 10, 5) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeVM{series: lines, native: native}
+			sc, _ := setup(t, f, 64<<20, func(o *Options) { o.ExportFormat = vm.FormatNative })
+			for i := 0; i < 3; i++ {
+				if dump := seriesDump(t, sc, req); !strings.Contains(dump, `job="a"`) {
+					t.Fatalf("request %d: no data after the fallback: %q", i, dump)
+				}
+			}
+			if f.nativeN != 1 || f.exportCalls() != 3 {
+				t.Fatalf("want the native export tried once, then JSON for every request: %d native, %d JSON", f.nativeN, f.exportCalls())
+			}
+		})
 	}
 }

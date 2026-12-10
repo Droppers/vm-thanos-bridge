@@ -1,4 +1,4 @@
-package blockbuilder
+package extsort
 
 import (
 	"fmt"
@@ -11,8 +11,8 @@ import (
 func TestCoalescerBounds(t *testing.T) {
 	emitted := map[string][]int64{}
 	maxPending := 0
-	var c *coalescer
-	c = newCoalescer(1000*128, func(l labels.Labels, ts []int64, vs []float64) error {
+	var c *Coalescer
+	c = NewCoalescer(1000*128, func(l labels.Labels, ts []int64, vs []float64) error {
 		if _, dup := emitted[l.String()]; dup {
 			emitted[l.String()+" again"] = slices.Clone(ts)
 		} else {
@@ -22,7 +22,7 @@ func TestCoalescerBounds(t *testing.T) {
 	})
 	add := func(i int, ts ...int64) {
 		t.Helper()
-		if err := c.add(labels.FromStrings("s", fmt.Sprint(i)), ts, make([]float64, len(ts))); err != nil {
+		if err := c.Add(labels.FromStrings("s", fmt.Sprint(i)), ts, make([]float64, len(ts))); err != nil {
 			t.Fatal(err)
 		}
 		maxPending = max(maxPending, len(c.queue)-c.head)
@@ -42,7 +42,7 @@ func TestCoalescerBounds(t *testing.T) {
 		add(1_000_000+i, 1, 2)
 	}
 	add(-1, 9)
-	if err := c.flush(); err != nil {
+	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
 	if got := emitted[`{s="-1"}`]; !slices.Equal(got, []int64{2, 3, 5, 6}) {

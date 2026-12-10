@@ -59,6 +59,10 @@ type Options struct {
 // ExportFunc streams all series of the window into fn.
 type ExportFunc func(ctx context.Context, fn func(*vm.Series) error) error
 
+// DefaultCoalesceSamples is the default sample budget for joining a series'
+// fragments before encoding (16 bytes per sample: 32 MiB).
+const DefaultCoalesceSamples = 2 << 20
+
 // Stats describes a built block.
 type Stats struct {
 	ULID             ulid.ULID
@@ -106,9 +110,9 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 	add := func(lbls labels.Labels, ts []int64, vs []float64) error {
 		return sorter.Add(extsort.Record{Labels: lbls, Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, sorter.ChunkWindow)})
 	}
-	var co *coalescer
+	var co *extsort.Coalescer
 	if opts.CoalesceSamples >= 0 {
-		co = newCoalescer(cmp.Or(opts.CoalesceSamples, DefaultCoalesceSamples), add)
+		co = extsort.NewCoalescer(cmp.Or(opts.CoalesceSamples, DefaultCoalesceSamples), add)
 	}
 	err := export(ctx, func(s *vm.Series) error {
 		ts, vs := clip(s.Timestamps, s.Values, mint, maxt)
@@ -116,12 +120,12 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 			return nil
 		}
 		if co != nil {
-			return co.add(s.Labels, ts, vs)
+			return co.Add(s.Labels, ts, vs)
 		}
 		return add(s.Labels, ts, vs)
 	})
 	if err == nil && co != nil {
-		err = co.flush()
+		err = co.Flush()
 		st.Coalesced = co.Joined
 	}
 	if err != nil {

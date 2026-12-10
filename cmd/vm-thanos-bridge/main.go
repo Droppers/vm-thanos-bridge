@@ -172,7 +172,8 @@ func cmdRun(args []string) error {
 		maxSamples     = fs.Int64("store.max-samples", 50_000_000, "max samples per Series() call (0 = unlimited)")
 		storeTmpDir    = fs.String("store.tmp-dir", "", "spill dir for sorting large Series() results (default <shipper.dir>/store-tmp)")
 		sortBufferMB   = fs.Int("store.sort-buffer-mb", 64, "in-memory sort budget per Series() call before spilling (MiB)")
-		exportReduce   = fs.Bool("store.export-reduce-mem", false, "use reduce_mem_usage exports for Series() (flat VM memory, ~6x more data for live series)")
+		exportReduce   = fs.Bool("store.export-reduce-mem", false, "with --store.export-format=json: use reduce_mem_usage exports for every Series() call (flat VM memory, ~6x more data for live series)")
+		storeFormat    = fs.String("store.export-format", "native", "export used by Series(): native (/api/v1/export/native; falls back to json if it can't be decoded) or json (/api/v1/export)")
 		maxConcurrent  = fs.Int("store.max-concurrent-series", 4, "max concurrent Series() exports from VictoriaMetrics")
 		coalesceWait   = fs.Duration("store.coalesce-wait", 100*time.Millisecond, "how long the shards of a sharded query wait for each other to share one export")
 		handoffGrace   = fs.Duration("shipper.handoff-grace", 30*time.Minute, "keep serving a window via StoreAPI this long after its upload (Store Gateway sync + Query endpoint refresh)")
@@ -224,7 +225,11 @@ func cmdRun(args []string) error {
 	if *storeTmpDir == "" {
 		*storeTmpDir = filepath.Join(*shipDir, "store-tmp")
 	}
-	storeOpts := store.Options{ExternalLabels: ext, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
+	storeExportFormat, err := vm.ParseExportFormat(*storeFormat)
+	if err != nil {
+		return err
+	}
+	storeOpts := store.Options{ExportFormat: storeExportFormat, ExternalLabels: ext, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
 		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent,
 		CoalesceWait: *coalesceWait}
 

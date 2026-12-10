@@ -53,6 +53,7 @@ func cmdVerify(args []string) error {
 		recheck     = fs.Duration("fuzz.recheck-delay", 30*time.Second, "run cases with differences again after this delay to tell transient from persistent ones (negative disables)")
 		replay      = fs.String("replay", "", "replay the cases in this file (JSON from the /mismatches page) once, print the results and exit")
 		tmpDir      = fs.String("tmp-dir", os.TempDir()+"/vmverify", "spill dir of the in-process bridge")
+		storeFormat = fs.String("store.export-format", "native", "export used by the in-process bridge: native or json")
 
 		queryURL      = fs.String("query.url", "", "Thanos Query of the stack under test (empty disables the query checks)")
 		frontendURL   = fs.String("query.frontend-url", "", "its Query Frontend (exact comparison with Query, both without dedup)")
@@ -114,7 +115,11 @@ func cmdVerify(args []string) error {
 		if err != nil {
 			return err
 		}
-		st := store.New(vmc, store.Options{ExternalLabels: ext, Retention: *retention, ChunkWindow: chunkWindow.Milliseconds(),
+		format, err := vm.ParseExportFormat(*storeFormat)
+		if err != nil {
+			return err
+		}
+		st := store.New(vmc, store.Options{ExportFormat: format, ExternalLabels: ext, Retention: *retention, ChunkWindow: chunkWindow.Milliseconds(),
 			InBucket: fz.InBucket, TmpDir: *tmpDir, SortBufferBytes: 64 << 20},
 			log.With(logger, "component", "store"), prometheus.WrapRegistererWithPrefix("vmverify_", reg))
 		lis := bufconn.Listen(1 << 20)

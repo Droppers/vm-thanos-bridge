@@ -46,3 +46,7 @@ First public release.
   completely are skipped (`vmbridge_shipper_upload_resumed_bytes_total`). On shutdown, an upload in
   progress may finish first (`--shipper.shutdown-upload-timeout`, default 5m; a second signal stops
   right away).
+- `run`: Series() reads VictoriaMetrics' native export too (`--store.export-format`, default
+  `native`, falling back to `json` like the shipper; `vmbridge_store_native_export_fallbacks_total`).
+  Samples outside the requested range are dropped and a series' fragments joined before encoding;
+  the chunks are identical to the JSON export's.
