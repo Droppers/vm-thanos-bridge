@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -239,6 +241,70 @@ func TestExportNativeChecksContentType(t *testing.T) {
 	if err := c.ExportNative(context.Background(), []string{AllSeriesSelector}, 0, 1, func(*Series) error { return nil }); !errors.Is(err, ErrNativeFormat) || !strings.Contains(err.Error(), "content type") {
 		t.Fatalf("got %v", err)
 	}
+}
+
+// Decoders and read buffers are pooled: concurrent exports, and exports after
+// one that stopped half-way, must not see each other's state.
+func TestExportNativePooledDecoders(t *testing.T) {
+	streams, want := map[string][]byte{}, map[string][]gotSeries{}
+	for i := range 6 {
+		key := fmt.Sprint(i)
+		var blocks [][2][]byte
+		for j := range 1 + 40*i {
+			ts := []int64{int64(1000 * j), int64(1000*j + 500), int64(1000*j + 700)}
+			mant := []int64{int64(i), int64(j), int64(i + j)}
+			blocks = append(blocks, [2][]byte{testMetricName("m", "stream", key, "series", fmt.Sprint(j)), testBlock(ts, mant, 0, mtZSTDNearestDelta2, mtZSTDNearestDelta)})
+			want[key] = append(want[key], gotSeries{
+				labels.FromStrings("__name__", "m", "stream", key, "series", fmt.Sprint(j)).String(),
+				ts, []float64{float64(i), float64(j), float64(i + j)},
+			})
+		}
+		streams[key] = testStream(0, 1<<40, blocks...)
+		streams["cut"+key] = streams[key][:len(streams[key])-5]
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", nativeContentType)
+		_, _ = w.Write(streams[r.Form.Get("match[]")])
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errStop := errors.New("stop")
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Go(func() {
+			rnd := rand.New(rand.NewSource(int64(g)))
+			for range 30 {
+				key := fmt.Sprint(rnd.Intn(6))
+				var got []gotSeries
+				switch rnd.Intn(4) {
+				case 0: // the caller stops after the first series
+					err := c.ExportNative(context.Background(), []string{key}, 0, 1, func(*Series) error { return errStop })
+					if !errors.Is(err, errStop) {
+						t.Errorf("stopped export %s: %v", key, err)
+					}
+				case 1: // the stream is cut off
+					if err := c.ExportNative(context.Background(), []string{"cut" + key}, 0, 1, func(*Series) error { return nil }); err == nil {
+						t.Errorf("cut export %s: no error", key)
+					}
+				default:
+					err := c.ExportNative(context.Background(), []string{key}, 0, 1, func(s *Series) error {
+						got = append(got, gotSeries{s.Labels.String(), slices.Clone(s.Timestamps), slices.Clone(s.Values)})
+						return nil
+					})
+					if err != nil {
+						t.Errorf("export %s: %v", key, err)
+					} else if !reflect.DeepEqual(got, want[key]) {
+						t.Errorf("export %s: got %+v, want %+v", key, got, want[key])
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // ---------------------------------------------------------------------------

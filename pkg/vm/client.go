@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -178,8 +179,9 @@ func (c *Client) export(ctx context.Context, selectors []string, startMs, endMs 
 		_ = resp.Body.Close()
 	}()
 
+	r := getExportReader(resp.Body)
+	defer putExportReader(r)
 	var (
-		r    = bufio.NewReaderSize(resp.Body, 1<<20)
 		p    fastjson.Parser
 		sb   = newScratch()
 		s    Series
@@ -218,6 +220,25 @@ func (c *Client) export(ctx context.Context, selectors []string, startMs, endMs 
 			return ctx.Err()
 		}
 	}
+}
+
+// exportReadBuffer is the read buffer of an export response.
+const exportReadBuffer = 1 << 20
+
+// exportReaders holds the read buffers of finished exports. Allocating a new
+// 1 MiB buffer per export was three quarters of the bytes the bridge
+// allocated under alert load (many small exports), and most of its GC work.
+var exportReaders = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, exportReadBuffer) }}
+
+func getExportReader(r io.Reader) *bufio.Reader {
+	br := exportReaders.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
+}
+
+func putExportReader(br *bufio.Reader) {
+	br.Reset(nil) // don't keep the response body reachable
+	exportReaders.Put(br)
 }
 
 // newScratch returns a ScratchBuilder that copies (and interns) added strings,

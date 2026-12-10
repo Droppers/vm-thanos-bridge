@@ -26,7 +26,6 @@ package vm
 // +Inf, -Inf and Prometheus' staleness marker.
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -37,6 +36,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/prometheus/model/labels"
@@ -107,12 +107,14 @@ func (c *Client) ExportNative(ctx context.Context, selectors []string, startMs, 
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, nativeContentType) {
 		return formatError("/api/v1/export/native: unexpected content type %q", ct)
 	}
-	d, err := newNativeDecoder()
+	d, err := getNativeDecoder()
 	if err != nil {
 		return err
 	}
-	defer d.close()
-	if err := d.decodeStream(ctx, bufio.NewReaderSize(resp.Body, 1<<20), fn); err != nil {
+	defer putNativeDecoder(d)
+	r := getExportReader(resp.Body)
+	defer putExportReader(r)
+	if err := d.decodeStream(ctx, r, fn); err != nil {
 		return fmt.Errorf("/api/v1/export/native: %w", err)
 	}
 	complete = true
@@ -141,6 +143,42 @@ func newNativeDecoder() (*nativeDecoder, error) {
 }
 
 func (d *nativeDecoder) close() { d.zd.Close() }
+
+// nativeDecoders holds the decoders of finished exports, with their zstd
+// decoder and buffers. A zstd decoder without a stream starts no goroutines,
+// so one that the pool drops needs no Close.
+var nativeDecoders sync.Pool
+
+// maxPooledBuffer: buffers that grew beyond this (rare, very large blocks) are
+// not kept in the pool.
+const maxPooledBuffer = 1 << 20
+
+func getNativeDecoder() (*nativeDecoder, error) {
+	if d, ok := nativeDecoders.Get().(*nativeDecoder); ok {
+		return d, nil
+	}
+	return newNativeDecoder()
+}
+
+func putNativeDecoder(d *nativeDecoder) {
+	// Forget the last series: its labels belong to the previous caller, and
+	// the next stream must not match its metric name.
+	d.lbls = labels.EmptyLabels()
+	d.prevMn = d.prevMn[:0]
+	d.s = Series{Timestamps: d.s.Timestamps[:0], Values: d.s.Values[:0]}
+	for _, b := range []*[]byte{&d.mn, &d.prevMn, &d.blk, &d.tag, &d.zbuf} {
+		if cap(*b) > maxPooledBuffer {
+			*b = nil
+		}
+	}
+	if cap(d.ints) > maxPooledBuffer/8 {
+		d.ints = nil
+	}
+	if cap(d.s.Timestamps) > maxPooledBuffer/8 {
+		d.s.Timestamps, d.s.Values = nil, nil
+	}
+	nativeDecoders.Put(d)
+}
 
 func (d *nativeDecoder) decodeStream(ctx context.Context, r io.Reader, fn func(*Series) error) error {
 	var hdr [16]byte
