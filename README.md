@@ -203,9 +203,10 @@ not provide TLS or authentication.
 - **Source:** run `make build` from the repository root with the Go version
   in [`go.mod`](go.mod).
 
-Run `vm-thanos-bridge run --help` for all flags and defaults. The other
-subcommands have their own help: `promconfig-sync`, `build-block` (build
-or upload a block for one time window), and `verify`.
+[Configuration](docs/configuration.md) describes every flag, or run
+`vm-thanos-bridge run --help`. The other subcommands have their own help:
+`promconfig-sync`, `build-block` (build or upload a block for one time
+window), and `verify`. See [Commands](docs/commands.md).
 
 Tested with VictoriaMetrics `v1.157.0` (single-node and cluster) and Thanos
 `v0.42.4` and `v0.42.5`. The bridge uses VictoriaMetrics’ native export by
@@ -213,7 +214,23 @@ default and falls back to JSON if it can’t decode it. Check the
 [changelog](CHANGELOG.md) before upgrading: flags, metrics, and shipper
 state may change before 1.0.
 
+## Documentation
+
+The [docs](docs) go into more depth:
+
+- [How it works](docs/how-it-works.md): serving queries, building and shipping
+  blocks, and what the shipper guarantees
+- [Configuration](docs/configuration.md): every flag, retention and timing,
+  high availability, VictoriaMetrics cluster, TLS, and Kubernetes
+- [Commands](docs/commands.md): `promconfig-sync`, `build-block`, and `verify`
+- [Monitoring](docs/monitoring.md): metrics, alerts, and troubleshooting
+- [Performance and sizing](docs/performance.md): measurements and tuning
+- [Compatibility and limitations](docs/compatibility.md)
+- [Development](docs/development.md)
+
 ## Development
+
+See [Development](docs/development.md) for all tests and the release process.
 
 - `make test` runs the Go tests.
 - `make smoke` checks live queries and shipped blocks. Use
