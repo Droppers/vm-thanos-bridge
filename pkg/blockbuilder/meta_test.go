@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/thanos-io/objstore"
@@ -25,7 +25,7 @@ func buildSmallBlock(t *testing.T, dir string) *Stats {
 	t.Helper()
 	mint := int64(1_700_000_000_000) - int64(1_700_000_000_000)%7_200_000
 	maxt := mint + 7_200_000
-	st, err := Build(context.Background(), log.NewNopLogger(), Options{Dir: dir, ExternalLabels: labels.FromStrings("replica", "a")}, mint, maxt,
+	st, err := Build(context.Background(), slog.New(slog.DiscardHandler), Options{Dir: dir, ExternalLabels: labels.FromStrings("replica", "a")}, mint, maxt,
 		func(_ context.Context, fn func(*vm.Series) error) error {
 			for i := 0; i < 50; i++ {
 				s := &vm.Series{Labels: labels.FromStrings("__name__", "m", "i", strconv.Itoa(i))}
@@ -85,7 +85,7 @@ func TestUploadResumesInterruptedUpload(t *testing.T) {
 	_ = inner.Upload(ctx, id+"/index", bytes.NewReader(index[:len(index)/2]))
 
 	bkt := &recordingBucket{Bucket: inner}
-	skipped, err := Upload(ctx, log.NewNopLogger(), bkt, st.Dir)
+	skipped, err := Upload(ctx, slog.New(slog.DiscardHandler), bkt, st.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestUploadResumesInterruptedUpload(t *testing.T) {
 	// A fresh upload stores everything, meta.json last.
 	st2 := buildSmallBlock(t, t.TempDir())
 	bkt2 := &recordingBucket{Bucket: objstore.NewInMemBucket()}
-	if skipped, err := Upload(ctx, log.NewNopLogger(), bkt2, st2.Dir); err != nil || skipped != 0 {
+	if skipped, err := Upload(ctx, slog.New(slog.DiscardHandler), bkt2, st2.Dir); err != nil || skipped != 0 {
 		t.Fatalf("fresh upload: skipped %d, %v", skipped, err)
 	}
 	if n := len(bkt2.uploads); n < 3 || bkt2.uploads[n-1] != path.Join(st2.ULID.String(), MetaFilename) {
@@ -116,7 +116,7 @@ func TestUploadStopsWhenTheBucketCannotBeChecked(t *testing.T) {
 	st := buildSmallBlock(t, t.TempDir())
 	inner := objstore.NewInMemBucket()
 	bkt := &recordingBucket{Bucket: inner, attributesErr: errors.New("bucket unreachable")}
-	if _, err := Upload(context.Background(), log.NewNopLogger(), bkt, st.Dir); err == nil {
+	if _, err := Upload(context.Background(), slog.New(slog.DiscardHandler), bkt, st.Dir); err == nil {
 		t.Fatal("expected an error")
 	}
 	if ok, _ := inner.Exists(context.Background(), path.Join(st.ULID.String(), MetaFilename)); ok {

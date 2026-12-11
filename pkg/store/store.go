@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,8 +21,6 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/model/labels"
@@ -97,7 +96,7 @@ type Store struct {
 
 	vm     *vm.Client
 	opts   Options
-	logger log.Logger
+	logger *slog.Logger
 	sem    chan struct{}
 
 	requests  *prometheus.CounterVec
@@ -120,7 +119,7 @@ type Store struct {
 var reqSeq atomic.Uint64
 
 // New creates a Store.
-func New(c *vm.Client, opts Options, logger log.Logger, reg prometheus.Registerer) *Store {
+func New(c *vm.Client, opts Options, logger *slog.Logger, reg prometheus.Registerer) *Store {
 	if opts.TmpDir == "" {
 		opts.TmpDir = filepath.Join(os.TempDir(), "vmbridge-store")
 	}
@@ -664,7 +663,7 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 		}
 		if s.nativeFailed.CompareAndSwap(false, true) {
 			s.nativeFallbacks.Inc()
-			level.Warn(s.logger).Log("msg", "native export unusable, using the JSON export for Series() from now on", "err", err)
+			s.logger.Warn("native export unusable, using the JSON export for Series() from now on", "err", err)
 		}
 		if routed { // the sinks already have part of the result: this request can't switch
 			return unavailable(err)
@@ -827,6 +826,6 @@ func (s *Store) observe(method string, start time.Time, err error) {
 	s.duration.WithLabelValues(method).Observe(time.Since(start).Seconds())
 	s.requests.WithLabelValues(method, result(err)).Inc()
 	if err != nil {
-		level.Warn(s.logger).Log("msg", "store request failed", "method", method, "err", err)
+		s.logger.Warn("store request failed", "method", method, "err", err)
 	}
 }

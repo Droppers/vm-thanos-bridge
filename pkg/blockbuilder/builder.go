@@ -15,14 +15,13 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
@@ -82,7 +81,7 @@ type Stats struct {
 }
 
 // Build builds a block for [mint, maxt) (maxt exclusive, like TSDB block meta).
-func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int64, export ExportFunc) (*Stats, error) {
+func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt int64, export ExportFunc) (*Stats, error) {
 	if opts.RunBufferBytes <= 0 {
 		opts.RunBufferBytes = 64 << 20
 	}
@@ -165,7 +164,7 @@ func Build(ctx context.Context, logger log.Logger, opts Options, mint, maxt int6
 	}
 	st.Dir = final
 	st.WriteDuration = time.Since(t1)
-	level.Info(logger).Log("msg", "built block", "ulid", id, "mint", time.UnixMilli(mint).UTC(), "maxt", time.UnixMilli(maxt).UTC(),
+	logger.Info("built block", "ulid", id, "mint", time.UnixMilli(mint).UTC(), "maxt", time.UnixMilli(maxt).UTC(),
 		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "runs", st.Runs, "fragmented", st.FragmentedSeries, "coalesced", st.Coalesced,
 		"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 	return st, nil

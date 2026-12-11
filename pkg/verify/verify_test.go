@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -15,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
@@ -216,7 +216,7 @@ func serve(t *testing.T, f *fakeVM, chunkWindow int64, inBucket func(int64) bool
 		t.Fatal(err)
 	}
 	st := store.New(vmc, store.Options{ExternalLabels: ext, Retention: 48 * time.Hour, ChunkWindow: chunkWindow, InBucket: inBucket,
-		TmpDir: t.TempDir(), CoalesceWait: 20 * time.Millisecond}, log.NewNopLogger(), prometheus.NewRegistry())
+		TmpDir: t.TempDir(), CoalesceWait: 20 * time.Millisecond}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
 	thanospb.RegisterStoreServer(gs, st)
@@ -247,7 +247,7 @@ func newFuzzerOpts(t *testing.T, ref, cand *fakeVM, candWindow int64, opts FuzzO
 	rc := serve(t, ref, w2h, inBucket)
 	cc := serve(t, cand, candWindow, inBucket)
 	fz = NewFuzzer(thanospb.NewStoreClient(rc), thanospb.NewInfoClient(rc), thanospb.NewStoreClient(cc),
-		FuzzOptions{ExternalLabels: ext, MaxAge: 30 * time.Hour, Seed: opts.Seed, MaxSeries: 40, RecheckDelay: opts.RecheckDelay}, log.NewNopLogger(), reg)
+		FuzzOptions{ExternalLabels: ext, MaxAge: 30 * time.Hour, Seed: opts.Seed, MaxSeries: 40, RecheckDelay: opts.RecheckDelay}, slog.New(slog.DiscardHandler), reg)
 	if err := fz.RefreshCoverage(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestQueryChecks(t *testing.T) {
 	defer reference.Close()
 	qc := NewQueryChecker(QueryOptions{QueryURL: query.URL, FrontendURL: frontend.URL, ReferenceURL: reference.URL,
 		Queries: []Query{{Expr: "sum by (job) (up)", Tol: 0.02}}, Step: time.Minute, DropLabels: []string{"prometheus_replica", "prometheus"}},
-		log.NewNopLogger(), prometheus.NewRegistry())
+		slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	res := qc.Round(context.Background(), time.UnixMilli(1_000_000))
 	if len(res) != 1 || res[0].Frontend == nil || res[0].Reference == nil {
 		t.Fatalf("results: %+v", res)

@@ -11,8 +11,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -107,7 +105,7 @@ func cmdVerify(args []string) error {
 		fz := verify.NewFuzzer(thanospb.NewStoreClient(conn), thanospb.NewInfoClient(conn), nil, verify.FuzzOptions{
 			ExternalLabels: ext, MaxSeries: *maxSeries, MaxSamples: *maxSamples, MaxAge: *maxAge, ChunkWindow: *chunkWindow,
 			Timeout: *timeout, Seed: *seed, RecheckDelay: *recheck,
-		}, log.With(logger, "component", "fuzzer"), reg)
+		}, logger.With("component", "fuzzer"), reg)
 
 		// The bridge code under test, in-process: serves the full retention and cuts
 		// chunks per block window like the shipper (byte-identical chunks).
@@ -121,7 +119,7 @@ func cmdVerify(args []string) error {
 		}
 		st := store.New(vmc, store.Options{ExportFormat: format, ExternalLabels: ext, Retention: *retention, ChunkWindow: chunkWindow.Milliseconds(),
 			InBucket: fz.InBucket, TmpDir: *tmpDir, SortBufferBytes: 64 << 20},
-			log.With(logger, "component", "store"), prometheus.WrapRegistererWithPrefix("vmverify_", reg))
+			logger.With("component", "store"), prometheus.WrapRegistererWithPrefix("vmverify_", reg))
 		lis := bufconn.Listen(1 << 20)
 		srv := grpc.NewServer(grpc.MaxSendMsgSize(1<<31 - 1))
 		thanospb.RegisterStoreServer(srv, st)
@@ -141,7 +139,7 @@ func cmdVerify(args []string) error {
 		mux.HandleFunc("/mismatches", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, fz.Reports()) })
 		go fz.Run(ctx, *fuzzPause)
 		started++
-		level.Info(logger).Log("msg", "fuzzer started", "vm", *vmURL, "store", *storeAddr, "labels", ext.String())
+		logger.Info("fuzzer started", "vm", *vmURL, "store", *storeAddr, "labels", ext.String())
 	}
 
 	if *queryURL != "" {
@@ -159,11 +157,11 @@ func cmdVerify(args []string) error {
 		}
 		qc := verify.NewQueryChecker(verify.QueryOptions{QueryURL: *queryURL, FrontendURL: *frontendURL, FrontendSplitInterval: *frontendSplit, ReferenceURL: *referenceURL,
 			Queries: qs, Range: *queryRange, Step: *queryStep, Offset: *queryOffset, DropLabels: dropLabels},
-			log.With(logger, "component", "queries"), reg)
+			logger.With("component", "queries"), reg)
 		mux.HandleFunc("/queries", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, qc.Last()) })
 		go qc.Run(ctx, *queryInterval)
 		started++
-		level.Info(logger).Log("msg", "query checks started", "queries", len(qs), "query", *queryURL, "frontend", *frontendURL, "reference", *referenceURL)
+		logger.Info("query checks started", "queries", len(qs), "query", *queryURL, "frontend", *frontendURL, "reference", *referenceURL)
 	}
 	if started == 0 {
 		return fmt.Errorf("nothing to do: set --vm.url/--store.address and/or --query.url")

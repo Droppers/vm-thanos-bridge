@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand"
 	"net"
@@ -13,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc"
@@ -101,7 +101,7 @@ func TestSeriesNativeMatchesJSONLive(t *testing.T) {
 	newStore := func(format vm.ExportFormat) thanospb.StoreClient {
 		st := New(c, Options{ExportFormat: format, ExternalLabels: labels.FromStrings("prometheus_replica", "live"),
 			Retention: 48 * time.Hour, ChunkWindow: 2 * 3600 * 1000, TmpDir: t.TempDir(), SortBufferBytes: 64 << 20},
-			log.NewNopLogger(), prometheus.NewRegistry())
+			slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 		lis := bufconn.Listen(1 << 20)
 		srv := grpc.NewServer(grpc.MaxSendMsgSize(1 << 30))
 		thanospb.RegisterStoreServer(srv, st)

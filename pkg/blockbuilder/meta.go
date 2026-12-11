@@ -14,15 +14,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/oklog/ulid/v2"
 	"github.com/thanos-io/objstore"
+
+	"github.com/Droppers/vm-thanos-bridge/internal/logging"
 )
 
 const (
@@ -133,7 +134,7 @@ func writeMeta(dir string, m *Meta) error {
 // interrupted write to the filesystem provider leaves a shorter file), so an
 // object of the right size under this ULID holds these bytes. meta.json, which
 // makes the block visible to Thanos, is always uploaded, and last.
-func Upload(ctx context.Context, logger log.Logger, bkt objstore.Bucket, dir string) (skippedBytes int64, err error) {
+func Upload(ctx context.Context, logger *slog.Logger, bkt objstore.Bucket, dir string) (skippedBytes int64, err error) {
 	id, err := ulid.Parse(filepath.Base(dir))
 	if err != nil {
 		return 0, fmt.Errorf("not a block dir: %w", err)
@@ -176,12 +177,12 @@ func Upload(ctx context.Context, logger log.Logger, bkt objstore.Bucket, dir str
 		case err != nil && !bkt.IsObjNotFoundErr(err):
 			return skippedBytes, fmt.Errorf("check %s: %w", dst, err)
 		}
-		if err := objstore.UploadFile(ctx, logger, bkt, src, dst); err != nil {
+		if err := objstore.UploadFile(ctx, logging.GoKit(logger), bkt, src, dst); err != nil {
 			return skippedBytes, fmt.Errorf("upload %s: %w", rel, err)
 		}
 	}
 	if skippedFiles > 0 {
-		level.Info(logger).Log("msg", "resumed upload: files stored by an earlier attempt are not uploaded again",
+		logger.Info("resumed upload: files stored by an earlier attempt are not uploaded again",
 			"ulid", id, "skipped_files", skippedFiles, "skipped_bytes", skippedBytes)
 	}
 	if err := bkt.Upload(ctx, path.Join(id.String(), MetaFilename), bytes.NewReader(metaBytes)); err != nil {

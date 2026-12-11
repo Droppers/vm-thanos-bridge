@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-kit/log"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -170,7 +170,7 @@ func newShipper(t *testing.T, dir string, bkt objstore.Bucket, c *clock, mods ..
 	for _, m := range mods {
 		m(&opts)
 	}
-	s, err := New(log.NewNopLogger(), vmc, bkt, opts, prometheus.NewRegistry())
+	s, err := New(slog.New(slog.DiscardHandler), vmc, bkt, opts, prometheus.NewRegistry())
 	if err != nil {
 		t.Fatal(err)
 	}

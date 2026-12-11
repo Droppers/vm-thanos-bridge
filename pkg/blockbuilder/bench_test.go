@@ -3,11 +3,11 @@ package blockbuilder
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand"
 	"testing"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/prometheus/model/labels"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
@@ -68,7 +68,7 @@ func BenchmarkBuild(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		st, err := Build(context.Background(), log.NewNopLogger(), Options{Dir: b.TempDir(), ExternalLabels: ext}, mint, maxt,
+		st, err := Build(context.Background(), slog.New(slog.DiscardHandler), Options{Dir: b.TempDir(), ExternalLabels: ext}, mint, maxt,
 			func(_ context.Context, fn func(*vm.Series) error) error {
 				for _, f := range stream {
 					if err := fn(&vm.Series{Labels: f.lbls, Timestamps: f.ts, Values: f.vs}); err != nil {

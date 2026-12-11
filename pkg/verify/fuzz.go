@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"regexp"
 	"slices"
@@ -11,8 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/model/labels"
@@ -104,7 +103,7 @@ type Fuzzer struct {
 	refInfo thanospb.InfoClient
 	cand    thanospb.StoreClient
 	opts    FuzzOptions
-	logger  log.Logger
+	logger  *slog.Logger
 	rnd     *rand.Rand // fuzz goroutine only
 	m       *fuzzMetrics
 
@@ -132,7 +131,7 @@ type fuzzMetrics struct {
 
 // NewFuzzer creates a fuzzer. cand may be set later with SetCandidate (the
 // in-process bridge needs the fuzzer's InBucket).
-func NewFuzzer(ref thanospb.StoreClient, refInfo thanospb.InfoClient, cand thanospb.StoreClient, opts FuzzOptions, logger log.Logger, reg prometheus.Registerer) *Fuzzer {
+func NewFuzzer(ref thanospb.StoreClient, refInfo thanospb.InfoClient, cand thanospb.StoreClient, opts FuzzOptions, logger *slog.Logger, reg prometheus.Registerer) *Fuzzer {
 	opts.defaults()
 	f := promauto.With(reg)
 	return &Fuzzer{
@@ -257,7 +256,7 @@ func (f *Fuzzer) Run(ctx context.Context, pause time.Duration) {
 	for ctx.Err() == nil {
 		if _, at := f.coverageSnapshot(); time.Since(at) > time.Minute {
 			if err := f.RefreshCoverage(ctx); err != nil {
-				level.Warn(f.logger).Log("msg", "coverage refresh failed", "err", err)
+				f.logger.Warn("coverage refresh failed", "err", err)
 				sleep(ctx, 30*time.Second)
 				continue
 			}
@@ -489,7 +488,7 @@ func (f *Fuzzer) input(ctx context.Context, cov []interval) (*caseInput, error) 
 		resp, err := f.ref.LabelValues(ctx, &thanospb.LabelValuesRequest{Label: l, Start: in.mint, End: in.maxt, Matchers: base,
 			PartialResponseStrategy: thanospb.PartialResponseStrategy_ABORT})
 		if err != nil {
-			level.Debug(f.logger).Log("msg", "label values", "label", l, "err", err)
+			f.logger.Debug("label values", "label", l, "err", err)
 		}
 		cache[l] = resp.GetValues()
 		return cache[l]
@@ -538,9 +537,9 @@ func (f *Fuzzer) record(api string, rep *Report) {
 		f.m.cases.WithLabelValues(api, "ok").Inc()
 		return
 	}
-	result, counter, lvl, msg := "mismatch", f.m.mismatches, level.Warn(f.logger), "mismatch"
+	result, counter, lvl, msg := "mismatch", f.m.mismatches, slog.LevelWarn, "mismatch"
 	if rep.Transient {
-		result, counter, lvl, msg = "mismatch_transient", f.m.transient, level.Info(f.logger), "transient mismatch (recheck clean)"
+		result, counter, lvl, msg = "mismatch_transient", f.m.transient, slog.LevelInfo, "transient mismatch (recheck clean)"
 	}
 	f.m.cases.WithLabelValues(api, result).Inc()
 	for k, v := range res.Mismatches {
@@ -548,14 +547,14 @@ func (f *Fuzzer) record(api string, rep *Report) {
 	}
 	rep.API, rep.Time = api, time.Now()
 	f.addReport(*rep)
-	kv := []any{"msg", msg, "api", api, "request", rep.Request, "mismatches", fmt.Sprint(res.Mismatches)}
+	kv := []any{"api", api, "request", rep.Request, "mismatches", fmt.Sprint(res.Mismatches)}
 	if len(res.Examples) > 0 {
 		kv = append(kv, "example", fmt.Sprintf("%s %s: %s", res.Examples[0].Kind, res.Examples[0].Series, res.Examples[0].Detail))
 	}
 	if rep.Error != "" {
 		kv = append(kv, "bridge_error", rep.Error)
 	}
-	lvl.Log(kv...)
+	f.logger.Log(context.Background(), lvl, msg, kv...)
 }
 
 // outcome of running one request (with all its shards) against both sides.
@@ -650,13 +649,13 @@ func unavailable(err error) bool {
 
 func (f *Fuzzer) unavailable(api string, rep *Report) *Report {
 	f.m.cases.WithLabelValues(api, "error_vm_unavailable").Inc()
-	level.Warn(f.logger).Log("msg", "VictoriaMetrics unavailable", "api", api, "err", rep.Error)
+	f.logger.Warn("VictoriaMetrics unavailable", "api", api, "err", rep.Error)
 	return nil
 }
 
 func (f *Fuzzer) skipped(api, reason string) *Report {
 	f.m.cases.WithLabelValues(api, "skipped").Inc()
-	level.Debug(f.logger).Log("msg", "case skipped", "api", api, "reason", reason)
+	f.logger.Debug("case skipped", "api", api, "reason", reason)
 	return nil
 }
 

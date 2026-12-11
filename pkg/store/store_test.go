@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc"
@@ -106,7 +106,7 @@ func setup(t *testing.T, f *fakeVM, sortBuffer int, mods ...func(*Options)) (tha
 	for _, m := range mods {
 		m(&opts)
 	}
-	st := New(c, opts, log.NewNopLogger(), prometheus.NewRegistry())
+	st := New(c, opts, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()

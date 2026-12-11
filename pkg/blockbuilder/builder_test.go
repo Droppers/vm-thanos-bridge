@@ -5,13 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
 	"github.com/prometheus/prometheus/tsdb"
@@ -92,7 +92,7 @@ func TestBuildRoundTrip(t *testing.T) {
 		t.Run(fmt.Sprintf("coalesce=%d", coalesce), func(t *testing.T) {
 			dir := t.TempDir()
 			ext := labels.FromStrings("prometheus_replica", "vm-0")
-			st, err := Build(context.Background(), log.NewNopLogger(), Options{Dir: dir, RunBufferBytes: 256 << 10, ExternalLabels: ext, CoalesceSamples: coalesce}, mint, maxt,
+			st, err := Build(context.Background(), slog.New(slog.DiscardHandler), Options{Dir: dir, RunBufferBytes: 256 << 10, ExternalLabels: ext, CoalesceSamples: coalesce}, mint, maxt,
 				func(_ context.Context, fn func(*vm.Series) error) error {
 					for _, e := range stream {
 						if err := fn(&vm.Series{Labels: e.lset, Timestamps: e.ts, Values: e.vs}); err != nil {

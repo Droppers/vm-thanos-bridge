@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path"
@@ -33,8 +34,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/oklog/ulid/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -141,7 +140,7 @@ func (e *bucketError) Unwrap() error { return e.err }
 
 // Shipper uploads blocks built from VictoriaMetrics.
 type Shipper struct {
-	logger log.Logger
+	logger *slog.Logger
 	vm     *vm.Client
 	bkt    objstore.Bucket
 	opts   Options
@@ -174,7 +173,7 @@ type Shipper struct {
 }
 
 // New creates a shipper and loads its state file.
-func New(logger log.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg prometheus.Registerer) (*Shipper, error) {
+func New(logger *slog.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, reg prometheus.Registerer) (*Shipper, error) {
 	if opts.BlockDuration <= 0 || opts.BlockDuration%time.Minute != 0 {
 		return nil, fmt.Errorf("invalid block duration %s", opts.BlockDuration)
 	}
@@ -274,7 +273,7 @@ func (s *Shipper) loadState() error {
 		if err := os.Rename(s.statePath(), aside); err != nil {
 			return fmt.Errorf("shipper state %s and moving it aside failed: %w", reason, err)
 		}
-		level.Error(s.logger).Log("msg", "shipper state unusable, moved aside; recovering from the bucket scan", "reason", reason, "moved_to", aside)
+		s.logger.Error("shipper state unusable, moved aside; recovering from the bucket scan", "reason", reason, "moved_to", aside)
 		s.resetFloor = true
 		return nil
 	}
@@ -353,7 +352,7 @@ func floorTo(ms, step int64) int64 {
 func (s *Shipper) Prepare(ctx context.Context) error {
 	keep := s.adoptKeptBlocks()
 	if err := blockbuilder.CleanupWorkDirs(s.opts.Dir, func(name string) bool { return keep[name] }); err != nil {
-		level.Warn(s.logger).Log("msg", "cleanup of old build dirs failed", "err", err)
+		s.logger.Warn("cleanup of old build dirs failed", "err", err)
 	}
 	if err := s.reconcileInflight(ctx); err != nil {
 		return fmt.Errorf("reconcile in-flight uploads: %w", err)
@@ -373,7 +372,7 @@ func (s *Shipper) Run(ctx context.Context) error {
 		if err == nil {
 			break
 		}
-		level.Error(s.logger).Log("msg", "shipper start-up failed, retrying (nothing is shipped until it succeeds)", "err", err)
+		s.logger.Error("shipper start-up failed, retrying (nothing is shipped until it succeeds)", "err", err)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -384,7 +383,7 @@ func (s *Shipper) Run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		if err := s.Sync(ctx); err != nil && ctx.Err() == nil {
-			level.Warn(s.logger).Log("msg", "shipper sync failed", "err", err)
+			s.logger.Warn("shipper sync failed", "err", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -424,16 +423,16 @@ func (s *Shipper) adoptKeptBlocks() map[string]bool {
 	s.mu.Unlock()
 
 	for _, c := range cands {
-		logger := log.With(s.logger, "window", time.UnixMilli(c.mint).UTC().Format(time.RFC3339), "ulid", c.id)
+		logger := s.logger.With("window", time.UnixMilli(c.mint).UTC().Format(time.RFC3339), "ulid", c.id)
 		st, m, err := blockbuilder.LoadBlock(filepath.Join(s.opts.Dir, c.id))
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				level.Warn(logger).Log("msg", "local block of an interrupted upload is unusable; the window is built again", "err", err)
+				logger.Warn("local block of an interrupted upload is unusable; the window is built again", "err", err)
 			}
 			continue
 		}
 		if m.MinTime != c.mint || m.MaxTime != c.mint+s.dur() || !labels.Equal(labels.FromMap(m.Thanos.Labels), s.opts.ExternalLabels) {
-			level.Info(logger).Log("msg", "local block of an interrupted upload doesn't match the current window or external labels; the window is built again")
+			logger.Info("local block of an interrupted upload doesn't match the current window or external labels; the window is built again")
 			continue
 		}
 		s.mu.Lock()
@@ -445,7 +444,7 @@ func (s *Shipper) adoptKeptBlocks() map[string]bool {
 		a.block = st
 		s.mu.Unlock()
 		keep[c.id] = true
-		level.Info(logger).Log("msg", "resuming the upload of a block kept across a restart", "series", st.Series, "samples", st.Samples)
+		logger.Info("resuming the upload of a block kept across a restart", "series", st.Series, "samples", st.Samples)
 	}
 	return keep
 }
@@ -497,7 +496,7 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 		}
 		if err := blockbuilder.DeletePartial(ctx, s.bkt, id); err != nil {
 			// Not a block without meta.json, so no duplicate; the compactor cleans it up eventually.
-			level.Warn(s.logger).Log("msg", "could not delete partial upload", "ulid", idStr, "err", err)
+			s.logger.Warn("could not delete partial upload", "ulid", idStr, "err", err)
 		}
 		return false, s.update(func(st *state) { delete(st.Inflight, k) })
 	}
@@ -513,7 +512,7 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 	s.mu.Unlock()
 	s.dropAttempt(mint) // a kept block is not needed any more
 	s.windows.WithLabelValues("recovered").Inc()
-	level.Info(s.logger).Log("msg", "in-flight upload was complete, window marked shipped", "ulid", idStr)
+	s.logger.Info("in-flight upload was complete, window marked shipped", "ulid", idStr)
 	return true, nil
 }
 
@@ -610,7 +609,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 	s.mu.Lock()
 	s.covered = covered
 	s.mu.Unlock()
-	level.Info(s.logger).Log("msg", "bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "marked_for_deletion", marked,
+	s.logger.Info("bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "marked_for_deletion", marked,
 		"took", time.Since(start).Round(time.Millisecond))
 	return nil
 }
@@ -805,7 +804,7 @@ func (s *Shipper) Sync(ctx context.Context) error {
 		for _, w := range abandoned {
 			s.dropAttempt(w)
 			s.windows.WithLabelValues("abandoned").Inc()
-			level.Error(s.logger).Log("msg", "window not shipped before the catch-up cutoff; it will be missing from the bucket",
+			s.logger.Error("window not shipped before the catch-up cutoff; it will be missing from the bucket",
 				"window", time.UnixMilli(w).UTC().Format(time.RFC3339))
 		}
 	}
@@ -835,14 +834,14 @@ func (s *Shipper) Sync(ctx context.Context) error {
 				s.bucketFailures++
 				wait := s.backoff(s.bucketFailures)
 				s.bucketRetryAt = s.now() + wait.Milliseconds()
-				level.Error(s.logger).Log("msg", "object storage error, pausing the shipper", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
+				s.logger.Error("object storage error, pausing the shipper", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
 					"consecutive_failures", s.bucketFailures, "retry_in", wait, "kept_block", a.block != nil, "err", err)
 				break
 			}
 			a.failures++
 			wait := s.backoff(a.failures)
 			a.next = s.now() + wait.Milliseconds()
-			level.Error(s.logger).Log("msg", "shipping window failed", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
+			s.logger.Error("shipping window failed", "window", time.UnixMilli(w).UTC().Format(time.RFC3339),
 				"attempt", a.failures, "retry_in", wait, "err", err)
 			continue
 		}
@@ -895,7 +894,7 @@ func (s *Shipper) prune() {
 
 // shipWindow makes sure [mint, maxt) ends up in the bucket exactly once.
 func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) error {
-	logger := log.With(s.logger, "window", time.UnixMilli(mint).UTC().Format(time.RFC3339))
+	logger := s.logger.With("window", time.UnixMilli(mint).UTC().Format(time.RFC3339))
 	k := key(mint)
 
 	// 1. Resolve an earlier attempt that may have reached the bucket.
@@ -917,7 +916,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 
 	// 2. Already in the bucket (from before a state reset, or compactor output)?
 	if ok, created := s.coverage(mint, maxt); ok {
-		level.Info(logger).Log("msg", "window already covered by blocks in the bucket, skipping")
+		logger.Info("window already covered by blocks in the bucket, skipping")
 		if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusCovered, UploadedAt: created} }); err != nil {
 			return err
 		}
@@ -941,14 +940,14 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		}
 		st, err := build(format)
 		if format == vm.FormatNative && errors.Is(err, vm.ErrNativeFormat) {
-			level.Warn(logger).Log("msg", "native export unusable, using the JSON export from now on", "err", err)
+			logger.Warn("native export unusable, using the JSON export from now on", "err", err)
 			s.nativeFailed.Store(true)
 			s.nativeFallbacks.Inc()
 			format = vm.FormatJSON
 			st, err = build(format)
 		}
 		if errors.Is(err, blockbuilder.ErrEmpty) {
-			level.Info(logger).Log("msg", "window has no samples")
+			logger.Info("window has no samples")
 			if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusEmpty} }); err != nil {
 				return err
 			}
@@ -960,7 +959,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		}
 		s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
 		s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
-		level.Info(logger).Log("msg", "built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "export_shards", shards,
+		logger.Info("built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "export_shards", shards,
 			"export_format", format, "fragments_coalesced", st.Coalesced, "fragments_merged", st.FragmentedSeries, "ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 		s.mu.Lock()
 		a.block = st
@@ -976,7 +975,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 // upload uploads the kept block of a window. On failure the block and the
 // in-flight entry are kept, so a retry uploads the same ULID, resuming where
 // the failed attempt stopped (also after a restart, see adoptKeptBlocks).
-func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int64, a *attempt) error {
+func (s *Shipper) upload(ctx context.Context, logger *slog.Logger, mint, maxt int64, a *attempt) error {
 	st := a.block
 	id := st.ULID.String()
 	uctx, done := s.uploadContext(ctx, logger, id)
@@ -993,10 +992,10 @@ func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int6
 		case !complete:
 			return &bucketError{fmt.Errorf("upload %s: %w", id, err)}
 		}
-		level.Warn(logger).Log("msg", "upload reported an error but the block is complete in the bucket", "ulid", id, "err", err)
+		logger.Warn("upload reported an error but the block is complete in the bucket", "ulid", id, "err", err)
 	}
 	s.phase.WithLabelValues("upload").Observe(time.Since(t0).Seconds())
-	level.Info(logger).Log("msg", "uploaded block", "ulid", id, "series", st.Series, "samples", st.Samples, "upload", time.Since(t0).Round(time.Millisecond))
+	logger.Info("uploaded block", "ulid", id, "series", st.Series, "samples", st.Samples, "upload", time.Since(t0).Round(time.Millisecond))
 
 	now, k := s.now(), key(mint)
 	if err := s.update(func(stt *state) {
@@ -1020,7 +1019,7 @@ func (s *Shipper) upload(ctx context.Context, logger log.Logger, mint, maxt int6
 // uploadContext returns the context of an upload. When ctx is cancelled (the
 // bridge shuts down), the upload continues for ShutdownUploadTimeout before it
 // is cancelled too. done must be called when the upload returns.
-func (s *Shipper) uploadContext(ctx context.Context, logger log.Logger, id string) (uctx context.Context, done func()) {
+func (s *Shipper) uploadContext(ctx context.Context, logger *slog.Logger, id string) (uctx context.Context, done func()) {
 	grace := s.opts.ShutdownUploadTimeout
 	if grace <= 0 {
 		return ctx, func() {}
@@ -1031,7 +1030,7 @@ func (s *Shipper) uploadContext(ctx context.Context, logger log.Logger, id strin
 		timer *time.Timer
 	)
 	stop := context.AfterFunc(ctx, func() {
-		level.Info(logger).Log("msg", "shutting down: letting the upload in progress finish", "ulid", id, "timeout", grace)
+		logger.Info("shutting down: letting the upload in progress finish", "ulid", id, "timeout", grace)
 		mu.Lock()
 		timer = time.AfterFunc(grace, cancel)
 		mu.Unlock()

@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -18,8 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/model/labels"
@@ -49,12 +48,12 @@ type Server struct {
 
 	opts     Options
 	hc       *http.Client
-	logger   log.Logger
+	logger   *slog.Logger
 	requests *prometheus.CounterVec
 }
 
 // New creates a Server.
-func New(opts Options, logger log.Logger, reg prometheus.Registerer) *Server {
+func New(opts Options, logger *slog.Logger, reg prometheus.Registerer) *Server {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 30 * time.Second
 	}
@@ -97,7 +96,7 @@ func (s *Server) observe(api string, err error) {
 	result := "success"
 	if err != nil {
 		result = "error"
-		level.Warn(s.logger).Log("msg", "sidecar API request failed", "api", api, "err", err)
+		s.logger.Warn("sidecar API request failed", "api", api, "err", err)
 	}
 	s.requests.WithLabelValues(api, result).Inc()
 }

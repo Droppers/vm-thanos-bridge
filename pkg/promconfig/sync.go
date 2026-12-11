@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,9 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 // Top-level sections vmagent does not use (rules, alerting, storage, ...).
@@ -260,7 +259,7 @@ func SyncOnce(opts Options) (bool, []string, error) {
 
 // Run keeps Out in sync with In until ctx is cancelled. vmagent picks up
 // changes via -promscrape.configCheckInterval.
-func Run(ctx context.Context, logger log.Logger, opts Options) error {
+func Run(ctx context.Context, logger *slog.Logger, opts Options) error {
 	if opts.Interval <= 0 {
 		opts.Interval = 30 * time.Second
 	}
@@ -268,11 +267,11 @@ func Run(ctx context.Context, logger log.Logger, opts Options) error {
 		changed, notes, err := SyncOnce(opts)
 		switch {
 		case err != nil:
-			level.Error(logger).Log("msg", "config sync failed", "err", err)
+			logger.Error("config sync failed", "err", err)
 		case changed:
-			level.Info(logger).Log("msg", "scrape config updated", "out", opts.Out)
+			logger.Info("scrape config updated", "out", opts.Out)
 			for _, n := range notes {
-				level.Warn(logger).Log("msg", "scrape setting differs from Prometheus", "detail", n)
+				logger.Warn("scrape setting differs from Prometheus", "detail", n)
 			}
 		}
 		select {

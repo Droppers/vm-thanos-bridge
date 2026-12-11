@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
-	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
@@ -150,7 +150,7 @@ func TestHandoffChunksIdenticalToBlock(t *testing.T) {
 	}
 
 	// The block the shipper would have uploaded for window W.
-	st, err := blockbuilder.Build(context.Background(), log.NewNopLogger(), blockbuilder.Options{
+	st, err := blockbuilder.Build(context.Background(), slog.New(slog.DiscardHandler), blockbuilder.Options{
 		Dir: t.TempDir(), ExternalLabels: labels.FromStrings("prometheus_replica", "vm-0"),
 	}, W, W+w, func(ctx context.Context, fn func(*vm.Series) error) error {
 		return vmc.ExportFragments(ctx, []string{`{__name__=~".+"}`}, W, W+w-1, fn)
@@ -162,7 +162,7 @@ func TestHandoffChunksIdenticalToBlock(t *testing.T) {
 
 	serve := func(inBucket func(int64) bool) thanospb.StoreClient {
 		store := New(vmc, Options{ExternalLabels: labels.FromStrings("prometheus_replica", "vm-0"), Retention: 48 * time.Hour,
-			TmpDir: t.TempDir(), CoalesceWait: 10 * time.Millisecond, ChunkWindow: w, InBucket: inBucket}, log.NewNopLogger(), prometheus.NewRegistry())
+			TmpDir: t.TempDir(), CoalesceWait: 10 * time.Millisecond, ChunkWindow: w, InBucket: inBucket}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 		lis := bufconn.Listen(1 << 20)
 		gs := grpc.NewServer()
 		thanospb.RegisterStoreServer(gs, store)

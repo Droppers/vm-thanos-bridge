@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -17,8 +18,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/promql/parser"
@@ -119,7 +118,7 @@ type PointResult struct {
 type QueryChecker struct {
 	opts   QueryOptions
 	hc     *http.Client
-	logger log.Logger
+	logger *slog.Logger
 
 	checks   *prometheus.CounterVec
 	points   *prometheus.CounterVec
@@ -134,7 +133,7 @@ type QueryChecker struct {
 }
 
 // NewQueryChecker creates a QueryChecker.
-func NewQueryChecker(opts QueryOptions, logger log.Logger, reg prometheus.Registerer) *QueryChecker {
+func NewQueryChecker(opts QueryOptions, logger *slog.Logger, reg prometheus.Registerer) *QueryChecker {
 	if opts.Range <= 0 {
 		opts.Range = 6 * time.Hour
 	}
@@ -222,13 +221,13 @@ func (c *QueryChecker) check(ctx context.Context, check string, q Query, vmx mat
 	other string, drop []string, tol float64, params url.Values) *PointResult {
 	if vmxErr != nil {
 		c.checks.WithLabelValues(check, "error").Inc()
-		level.Warn(c.logger).Log("msg", "query failed", "check", check, "endpoint", "query", "query", q.Expr, "err", vmxErr)
+		c.logger.Warn("query failed", "check", check, "endpoint", "query", "query", q.Expr, "err", vmxErr)
 		return &PointResult{Error: "vmx: " + vmxErr.Error()}
 	}
 	m, err := c.rangeQuery(ctx, check, other, q.Expr, start, end, drop, params)
 	if err != nil {
 		c.checks.WithLabelValues(check, "error").Inc()
-		level.Warn(c.logger).Log("msg", "query failed", "check", check, "query", q.Expr, "err", err)
+		c.logger.Warn("query failed", "check", check, "query", q.Expr, "err", err)
 		return &PointResult{Error: err.Error()}
 	}
 	if len(drop) > 0 {
@@ -241,7 +240,7 @@ func (c *QueryChecker) check(ctx context.Context, check string, q Query, vmx mat
 	c.lastRel.WithLabelValues(check, q.Expr).Set(r.MaxRelDiff)
 	if r.BadPoints > 0 {
 		c.checks.WithLabelValues(check, "mismatch").Inc()
-		level.Warn(c.logger).Log("msg", "query mismatch", "check", check, "query", q.Expr, "tolerance", tol, "bad_points", r.BadPoints,
+		c.logger.Warn("query mismatch", "check", check, "query", q.Expr, "tolerance", tol, "bad_points", r.BadPoints,
 			"points", r.Points, "series_only_vmx", r.OnlyHere, "series_only_other", r.OnlyThere, "max_rel_diff", r.MaxRelDiff, "first", r.FirstBadKey)
 	} else {
 		c.checks.WithLabelValues(check, "ok").Inc()

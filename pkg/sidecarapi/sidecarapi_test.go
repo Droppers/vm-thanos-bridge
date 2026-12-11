@@ -3,6 +3,7 @@ package sidecarapi
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/go-kit/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc"
@@ -86,7 +86,7 @@ func setup(t *testing.T, opts func(base string) Options) (*fake, *grpc.ClientCon
 	f := &fake{queries: map[string]string{}}
 	hs := httptest.NewServer(f)
 	t.Cleanup(hs.Close)
-	s := New(opts(hs.URL), log.NewNopLogger(), prometheus.NewRegistry())
+	s := New(opts(hs.URL), slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	lis := bufconn.Listen(1 << 20)
 	gs := grpc.NewServer()
 	s.Register(gs)
@@ -264,7 +264,7 @@ func TestPartialVMSelectResponseIsAnError(t *testing.T) {
 		_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":{}}`)
 	}))
 	defer hs.Close()
-	s := New(Options{MetadataURL: hs.URL}, log.NewNopLogger(), prometheus.NewRegistry())
+	s := New(Options{MetadataURL: hs.URL}, slog.New(slog.DiscardHandler), prometheus.NewRegistry())
 	var data map[string]any
 	if err := s.get(context.Background(), hs.URL, "/api/v1/metadata", nil, &data); status.Code(err) != codes.Unavailable {
 		t.Fatalf("want Unavailable, got %v", err)

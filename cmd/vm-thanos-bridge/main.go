@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	httppprof "net/http/pprof"
@@ -22,8 +23,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -36,6 +35,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/keepalive"
 
+	"github.com/Droppers/vm-thanos-bridge/internal/logging"
 	"github.com/Droppers/vm-thanos-bridge/pkg/blockbuilder"
 	"github.com/Droppers/vm-thanos-bridge/pkg/promconfig"
 	"github.com/Droppers/vm-thanos-bridge/pkg/shipper"
@@ -74,20 +74,11 @@ func parseTime(s string) (int64, error) {
 	return t.UnixMilli(), nil
 }
 
-func newLogger(lvl string) log.Logger {
-	l := log.NewLogfmtLogger(log.NewSyncWriter(os.Stderr))
-	l = log.With(l, "ts", log.DefaultTimestampUTC, "caller", log.DefaultCaller)
-	switch lvl {
-	case "debug":
-		return level.NewFilter(l, level.AllowDebug())
-	case "warn":
-		return level.NewFilter(l, level.AllowWarn())
-	default:
-		return level.NewFilter(l, level.AllowInfo())
-	}
+func newLogger(lvl string) *slog.Logger {
+	return logging.New(os.Stderr, logging.ParseLevel(lvl))
 }
 
-func loadBucket(logger log.Logger, file, inline string) (objstore.Bucket, error) {
+func loadBucket(logger *slog.Logger, file, inline string) (objstore.Bucket, error) {
 	conf := []byte(inline)
 	if file != "" {
 		var err error
@@ -98,7 +89,7 @@ func loadBucket(logger log.Logger, file, inline string) (objstore.Bucket, error)
 	if len(strings.TrimSpace(string(conf))) == 0 {
 		return nil, nil
 	}
-	return client.NewBucket(logger, conf, "vm-thanos-bridge", nil)
+	return client.NewBucket(logging.GoKit(logger), conf, "vm-thanos-bridge", nil)
 }
 
 func main() {
@@ -234,13 +225,13 @@ func cmdRun(args []string) error {
 		CoalesceWait: *coalesceWait}
 
 	// Shipper (created first: the store's MinTime depends on what is shipped).
-	bkt, err := loadBucket(log.With(logger, "component", "objstore"), *objFile, *objInline)
+	bkt, err := loadBucket(logger.With("component", "objstore"), *objFile, *objInline)
 	if err != nil {
 		return fmt.Errorf("objstore: %w", err)
 	}
 	var sh *shipper.Shipper
 	if bkt == nil {
-		level.Warn(logger).Log("msg", "no objstore config, shipping disabled (StoreAPI serves full retention)")
+		logger.Warn("no objstore config, shipping disabled (StoreAPI serves full retention)")
 		storeOpts.Window = 0
 	} else {
 		// A window must be built while VictoriaMetrics still has all of it.
@@ -252,7 +243,7 @@ func cmdRun(args []string) error {
 		if err != nil {
 			return err
 		}
-		sh, err = shipper.New(log.With(logger, "component", "shipper"), vmc, bkt, shipper.Options{
+		sh, err = shipper.New(logger.With("component", "shipper"), vmc, bkt, shipper.Options{
 			BlockDuration:    *blockDuration,
 			UploadDelay:      *uploadDelay,
 			ExtraUploadDelay: extraDelay,
@@ -281,7 +272,7 @@ func cmdRun(args []string) error {
 		storeOpts.ChunkWindow = blockDuration.Milliseconds()
 		storeOpts.InBucket = sh.InBucket
 	}
-	st := store.New(vmc, storeOpts, log.With(logger, "component", "store"), reg)
+	st := store.New(vmc, storeOpts, logger.With("component", "store"), reg)
 
 	tlsOpts := tlsconfig.ServerOptions{CertFile: *grpcTLSCert, KeyFile: *grpcTLSKey, ClientCAFile: *grpcTLSCA, MinVersion: *grpcTLSMin}
 	tlsCfg, err := tlsconfig.Server(tlsOpts)
@@ -320,10 +311,10 @@ func cmdRun(args []string) error {
 	targets := orDefault(*targetsURL)
 	if *targetsURL == "" && vmc.IsCluster() {
 		targets = "" // vmselect has no targets API: in a cluster, vmagent scrapes
-		level.Info(logger).Log("msg", "Targets API disabled: --vm.url is vmselect; set --targets.url to vmagent to enable it")
+		logger.Info("Targets API disabled: --vm.url is vmselect; set --targets.url to vmagent to enable it")
 	}
 	api := sidecarapi.New(sidecarapi.Options{ExternalLabels: ext, RulesURL: *rulesURL, TargetsURL: targets,
-		MetadataURL: orDefault(*metadataURL)}, log.With(logger, "component", "sidecar-api"), reg)
+		MetadataURL: orDefault(*metadataURL)}, logger.With("component", "sidecar-api"), reg)
 	api.Register(srv)
 	thanospb.RegisterInfoServer(srv, &infoServer{st: st, api: api})
 	hs := health.NewServer()
@@ -337,7 +328,7 @@ func cmdRun(args []string) error {
 	case tlsCfg != nil:
 		grpcSecurity = "TLS"
 	}
-	level.Info(logger).Log("msg", "StoreAPI listening", "version", version, "addr", *grpcAddr, "security", grpcSecurity,
+	logger.Info("StoreAPI listening", "version", version, "addr", *grpcAddr, "security", grpcSecurity,
 		"external_labels", ext.String(), "extra_upload_delay", extraDelay)
 
 	// HTTP.
@@ -379,7 +370,7 @@ func cmdRun(args []string) error {
 	case <-ctx.Done():
 	case err := <-errc:
 		if err != nil {
-			level.Error(logger).Log("msg", "component failed", "err", err)
+			logger.Error("component failed", "err", err)
 		}
 	}
 	// Also restores the default signal handling: a second signal stops the
@@ -390,7 +381,7 @@ func cmdRun(args []string) error {
 	select {
 	case <-shipperDone:
 	case <-time.After(time.Second):
-		level.Info(logger).Log("msg", "waiting for the shipper to stop (a second signal stops right away)")
+		logger.Info("waiting for the shipper to stop (a second signal stops right away)")
 		<-shipperDone
 	}
 	srv.GracefulStop()
@@ -445,9 +436,9 @@ func cmdPromConfigSync(args []string) error {
 		for i := 0; i < 60; i++ {
 			var notes []string
 			if _, notes, err = promconfig.SyncOnce(opts); err == nil {
-				level.Info(logger).Log("msg", "scrape config rendered", "out", *out)
+				logger.Info("scrape config rendered", "out", *out)
 				for _, n := range notes {
-					level.Warn(logger).Log("msg", "scrape setting differs from Prometheus", "detail", n)
+					logger.Warn("scrape setting differs from Prometheus", "detail", n)
 				}
 				return nil
 			}
