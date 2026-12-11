@@ -88,7 +88,7 @@ func TestSeriesNativeMatchesJSONLive(t *testing.T) {
 			t.Fatalf("import: %s", resp.Status)
 		}
 		if flushURL != "" {
-			if resp, err := http.Get(flushURL); err == nil {
+			if resp, err := http.Post(flushURL, "", nil); err == nil { // POST: VictoriaMetrics v1.158.0+ rejects GET
 				resp.Body.Close()
 			}
 		}

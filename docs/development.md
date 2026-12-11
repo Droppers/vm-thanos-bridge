@@ -41,11 +41,11 @@ shipping. It also runs the live tests. Options:
 - `VM_MODE=cluster` runs `vmselect`, `vminsert`, and two `vmstorage` nodes instead of single-node.
 - `GRPC_TLS=1` serves the bridge's gRPC with mutual TLS, and Thanos Query connects with a client
   certificate.
-- `VM_VERSION` sets the VictoriaMetrics version (default v1.157.0).
+- `VM_VERSION` sets the VictoriaMetrics version (default v1.158.0).
 
 **The end-to-end test** (`make e2e`) imports `DAYS` days (default 3) of `SERIES` synthetic series
 (default 20,000) into VictoriaMetrics, builds and uploads them as 2-hour blocks, and runs a one-shot
-Thanos v0.42.4 compactor that halts on any error: compaction to 8-hour and 48-hour blocks, and 5-minute
+Thanos v0.42.5 compactor that halts on any error: compaction to 8-hour and 48-hour blocks, and 5-minute
 downsampling. It then verifies the bucket and checks that every sample arrived.
 
 ## CI

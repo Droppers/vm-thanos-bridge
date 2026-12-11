@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 
 mode=${VM_MODE:-single}
 grpc_tls=${GRPC_TLS:-}
-vm_version=${VM_VERSION:-v1.157.0}
+vm_version=${VM_VERSION:-v1.158.0}
 work=$(mktemp -d "${TMPDIR:-/tmp}/vmbridge-smoke.XXXXXXXX")
 containers=()
 network=
@@ -85,7 +85,7 @@ for instance in a b; do
     "$instance" "$(( (start+1)*1000 ))" "$(( (start+2)*1000 ))"
 done | curl -fsS --max-time 10 --data-binary @- "$import_url"
 flush_ready() {
-  { [[ -z "$flush_url" ]] || curl -fs --max-time 2 -o /dev/null "$flush_url"; } &&
+  { [[ -z "$flush_url" ]] || curl -fs --max-time 2 -o /dev/null -X POST "$flush_url"; } &&
     curl -fs --max-time 2 -G "$vm_url/api/v1/query" --data-urlencode 'query=sum(vmbridge_ci_smoke)' \
       --data-urlencode "time=$((start+2))" | jq -e '.data.result[0].value[1] == "14"' >/dev/null
 }

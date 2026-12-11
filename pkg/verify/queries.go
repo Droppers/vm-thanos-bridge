@@ -32,6 +32,9 @@ type Query struct {
 
 var tolRe = regexp.MustCompile(`tol=([0-9.eE+-]+)`)
 
+// promql parses the queries of the query file, with Prometheus' default options.
+var promql = parser.NewParser(parser.Options{})
+
 // ParseQueries reads one query per line; a comment containing "tol=x" sets
 // the tolerance of the next query (tools/parity.py format).
 func ParseQueries(r io.Reader, defaultTol float64) ([]Query, error) {
@@ -313,7 +316,7 @@ func (c *QueryChecker) baseline(ctx context.Context, q Query, start, end int64) 
 // groupByReplica rewrites a query so the replica label survives aggregations
 // (added to "by" groupings and "on" vector matching).
 func groupByReplica(expr, label string) (string, error) {
-	e, err := parser.ParseExpr(expr)
+	e, err := promql.ParseExpr(expr)
 	if err != nil {
 		return "", err
 	}

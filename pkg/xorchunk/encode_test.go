@@ -19,7 +19,7 @@ func prometheusXOR(ts []int64, vs []float64) []byte {
 		panic(err)
 	}
 	for i := range ts {
-		app.Append(ts[i], vs[i])
+		app.Append(0, ts[i], vs[i]) // no start timestamp: plain XOR encoding
 	}
 	return c.Bytes()
 }

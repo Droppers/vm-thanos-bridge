@@ -6,6 +6,8 @@ import (
 	"github.com/prometheus/prometheus/promql/parser"
 )
 
+var promql = parser.NewParser(parser.Options{})
+
 // Vectors produced by hack/shardcheck from Thanos v0.42.5 storepb.ShardMatcher.
 var vectors = []struct {
 	lset   string
@@ -30,7 +32,7 @@ var vectors = []struct {
 
 func TestMatchesThanosVectors(t *testing.T) {
 	for _, v := range vectors {
-		lset, err := parser.ParseMetric(v.lset)
+		lset, err := promql.ParseMetric(v.lset)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +44,7 @@ func TestMatchesThanosVectors(t *testing.T) {
 
 func TestEveryShardGetsEachSeriesOnce(t *testing.T) {
 	for _, s := range []string{`{__name__="up", job="a"}`, `{__name__="up", job="b", instance="x"}`, `{}`} {
-		lset, _ := parser.ParseMetric(s)
+		lset, _ := promql.ParseMetric(s)
 		for _, by := range []bool{true, false} {
 			n := 0
 			for i := int64(0); i < 4; i++ {

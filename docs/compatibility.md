@@ -4,13 +4,13 @@
 
 | Component | Versions |
 |---|---|
-| VictoriaMetrics single-node, vmalert, vmagent | v1.157.0 |
-| VictoriaMetrics cluster (vmselect, vminsert, two vmstorage nodes) | v1.157.0-cluster |
-| VictoriaMetrics' native export format, decoded samples bit-identical to the JSON export | v1.87.0, v1.102.0, v1.122.0, v1.157.0, v1.157.0-cluster |
+| VictoriaMetrics single-node, vmalert, vmagent | v1.157.0, v1.158.0 |
+| VictoriaMetrics cluster (vmselect, vminsert, two vmstorage nodes) | v1.157.0-cluster, v1.158.0-cluster |
+| VictoriaMetrics' native export format, decoded samples bit-identical to the JSON export | v1.87.0, v1.102.0, v1.122.0, v1.157.0, v1.158.0 (the last two single-node and cluster) |
 | Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.4, v0.42.5 |
 | Prometheus Operator configuration (`promconfig-sync`) | The `prometheus.yaml.gz` Secret format of current releases |
 
-CI runs the smoke test against VictoriaMetrics v1.157.0 (single-node and cluster) and checks the
+CI runs the smoke test against VictoriaMetrics v1.158.0 (single-node and cluster) and checks the
 native format against the older releases listed above.
 
 ## What the bridge relies on

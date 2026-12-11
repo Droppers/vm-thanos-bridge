@@ -20,7 +20,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/model/value"
-	"github.com/prometheus/prometheus/promql/parser"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
@@ -97,7 +96,7 @@ func (f *fakeVM) selected(r *http.Request) ([]fakeSeries, error) {
 	start, end := parseMs(r.Form.Get("start")), parseMs(r.Form.Get("end"))
 	var mss [][]*labels.Matcher
 	for _, sel := range r.Form["match[]"] {
-		ms, err := parser.ParseMetricSelector(sel)
+		ms, err := promql.ParseMetricSelector(sel)
 		if err != nil {
 			return nil, err
 		}

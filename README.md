@@ -208,11 +208,11 @@ not provide TLS or authentication.
 `promconfig-sync`, `build-block` (build or upload a block for one time
 window), and `verify`. See [Commands](docs/commands.md).
 
-Tested with VictoriaMetrics `v1.157.0` (single-node and cluster) and Thanos
-`v0.42.4` and `v0.42.5`. The bridge uses VictoriaMetrics’ native export by
-default and falls back to JSON if it can’t decode it. Check the
-[changelog](CHANGELOG.md) before upgrading: flags, metrics, and shipper
-state may change before 1.0.
+Tested with VictoriaMetrics `v1.157.0` and `v1.158.0` (single-node and
+cluster) and Thanos `v0.42.4` and `v0.42.5`. The bridge uses
+VictoriaMetrics’ native export by default and falls back to JSON if it
+can’t decode it. Check the [changelog](CHANGELOG.md) before upgrading:
+flags, metrics, and shipper state may change before 1.0.
 
 ## Documentation
 

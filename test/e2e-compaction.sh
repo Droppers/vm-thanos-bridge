@@ -4,7 +4,7 @@
 #
 # 1. synthetic data for DAYS days into a scratch vmsingle
 # 2. one 2h block per window via `vm-thanos-bridge build-block`, uploaded to a scratch Azurite
-# 3. a one-shot Thanos v0.42.4 compactor (strict: halts on error)
+# 3. a one-shot Thanos v0.42.5 compactor (strict: halts on error)
 # 4. bucket inspect + verify, and a sample-count check
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -33,7 +33,7 @@ trap cleanup EXIT
 docker network create "$NET" >/dev/null
 docker run -d --name "$AZURITE" --network "$NET" -p 127.0.0.1::10000 mcr.microsoft.com/azure-storage/azurite:3.38.0 \
   azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck --disableProductStyleUrl >/dev/null
-docker run -d --name "$VM" --network "$NET" -p 127.0.0.1::8428 victoriametrics/victoria-metrics:v1.157.0 \
+docker run -d --name "$VM" --network "$NET" -p 127.0.0.1::8428 victoriametrics/victoria-metrics:v1.158.0 \
   -retentionPeriod=30d -search.latencyOffset=0s -search.maxExportSeries=100000000 >/dev/null
 VM_URL="http://$(docker port "$VM" 8428/tcp)"
 AZURITE_HOST=$(docker port "$AZURITE" 10000/tcp)
@@ -67,7 +67,7 @@ echo "== importing $SERIES series, $(iso $START) .. $(iso $END), 60s interval"
 bin/loadgen --vm.url="$VM_URL" --series="$SERIES" --start="$(iso "$START")" --duration=$((DAYS*24))h --interval=60s --workers=2 | tail -1
 # Give VictoriaMetrics' insert buffer time to hand the samples to storage, then flush.
 sleep 2
-curl -fsS "$VM_URL/internal/force_flush" >/dev/null
+curl -fsS -X POST "$VM_URL/internal/force_flush" >/dev/null # POST: v1.158.0+ rejects GET
 
 echo "== building + uploading $((DAYS*12)) blocks"
 total=0
@@ -83,7 +83,7 @@ echo "   uploaded samples: $total (expected $expected)"
 [[ "$total" -eq "$expected" ]]
 
 TH=(docker run --rm --network "$NET" -v "$PWD/$WORK/objstore-net.yaml:/objstore.yaml:ro")
-IMAGE=quay.io/thanos/thanos:v0.42.4
+IMAGE=quay.io/thanos/thanos:v0.42.5
 echo "== thanos compact (one shot, strict)"
 "${TH[@]}" --name "$COMPACTOR" "$IMAGE" compact --data-dir=/tmp/compact --objstore.config-file=/objstore.yaml --consistency-delay=0s \
   --retention.resolution-raw=14d --retention.resolution-5m=90d --retention.resolution-1h=90d \

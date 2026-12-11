@@ -36,7 +36,7 @@ spec:
               app.kubernetes.io/name: vm
       containers:
         - name: victoriametrics
-          image: victoriametrics/victoria-metrics:v1.157.0
+          image: victoriametrics/victoria-metrics:v1.158.0
           args:
             - -storageDataPath=/data/vm
             - -retentionPeriod=3d                 # longer than the bridge's --store.retention
@@ -57,7 +57,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: {drop: [ALL]}
         - name: vmalert
-          image: victoriametrics/vmalert:v1.157.0
+          image: victoriametrics/vmalert:v1.158.0
           args:
             - -rule=/etc/vmalert/rules/*.yaml
             - -datasource.url=http://localhost:8428

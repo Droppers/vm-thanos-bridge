@@ -8,7 +8,7 @@
 name: vm-thanos-bridge-quickstart
 
 x-thanos: &thanos
-  image: quay.io/thanos/thanos:${THANOS_VERSION:-v0.42.4}
+  image: quay.io/thanos/thanos:${THANOS_VERSION:-v0.42.5}
   user: "65532:65532"
   restart: unless-stopped
   volumes:
@@ -21,13 +21,13 @@ x-thanos: &thanos
 services:
   # The bridge image runs as a non-root user: make the volumes writable for it (and for Thanos).
   init:
-    image: busybox:1.37
+    image: busybox:1.38
     command: ["sh", "-c", "chown -R 65532:65532 /bucket /bridge /store /compact"]
     volumes: [bucket:/bucket, bridge:/bridge, store:/store, compact:/compact]
 
   # Scrapes the stack itself (scrape.yaml) and keeps 3 days of data.
   victoriametrics:
-    image: victoriametrics/victoria-metrics:${VM_VERSION:-v1.157.0}
+    image: victoriametrics/victoria-metrics:${VM_VERSION:-v1.158.0}
     restart: unless-stopped
     command:
       - -retentionPeriod=3d
@@ -39,7 +39,7 @@ services:
 
   # Evaluates rules.yaml against VictoriaMetrics and writes recording rule results back to it.
   vmalert:
-    image: victoriametrics/vmalert:${VM_VERSION:-v1.157.0}
+    image: victoriametrics/vmalert:${VM_VERSION:-v1.158.0}
     restart: unless-stopped
     command:
       - -rule=/etc/vmalert/rules.yaml
