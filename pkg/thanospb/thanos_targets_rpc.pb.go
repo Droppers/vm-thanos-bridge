@@ -80,8 +80,8 @@ type TargetsRequest_State int32
 
 const (
 	TargetsRequest_ANY TargetsRequest_State = 0
-	// / This will make sure strings.ToLower(.String()) will match 'active' and 'dropped' values for
-	// / Prometheus HTTP API.
+	/// This will make sure strings.ToLower(.String()) will match 'active' and 'dropped' values for
+	/// Prometheus HTTP API.
 	TargetsRequest_ACTIVE  TargetsRequest_State = 1
 	TargetsRequest_DROPPED TargetsRequest_State = 2
 )
@@ -250,13 +250,13 @@ type isTargetsResponse_Result interface {
 }
 
 type TargetsResponse_Targets struct {
-	// / structure with targets. It is up to server implementation to decide how many of those to put here within single frame.
+	/// structure with targets. It is up to server implementation to decide how many of those to put here within single frame.
 	Targets *TargetDiscovery `protobuf:"bytes,1,opt,name=targets,proto3,oneof"`
 }
 
 type TargetsResponse_Warning struct {
-	// / warning is considered an information piece in place of series for warning purposes.
-	// / It is used to warn rule API users about suspicious cases or partial response (if enabled).
+	/// warning is considered an information piece in place of series for warning purposes.
+	/// It is used to warn rule API users about suspicious cases or partial response (if enabled).
 	Warning string `protobuf:"bytes,2,opt,name=warning,proto3,oneof"`
 }
 

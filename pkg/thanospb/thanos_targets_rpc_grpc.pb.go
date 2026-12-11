@@ -32,8 +32,8 @@ const (
 //
 // / Targets represents API that is responsible for gathering targets and their states.
 type TargetsClient interface {
-	// / Targets has info for all targets.
-	// / Returned targets are expected to include external labels.
+	/// Targets has info for all targets.
+	/// Returned targets are expected to include external labels.
 	Targets(ctx context.Context, in *TargetsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TargetsResponse], error)
 }
 
@@ -70,8 +70,8 @@ type Targets_TargetsClient = grpc.ServerStreamingClient[TargetsResponse]
 //
 // / Targets represents API that is responsible for gathering targets and their states.
 type TargetsServer interface {
-	// / Targets has info for all targets.
-	// / Returned targets are expected to include external labels.
+	/// Targets has info for all targets.
+	/// Returned targets are expected to include external labels.
 	Targets(*TargetsRequest, grpc.ServerStreamingServer[TargetsResponse]) error
 	mustEmbedUnimplementedTargetsServer()
 }

@@ -156,13 +156,13 @@ type isMetricMetadataResponse_Result interface {
 }
 
 type MetricMetadataResponse_Metadata struct {
-	// / A collection of metric metadata entries.
+	/// A collection of metric metadata entries.
 	Metadata *MetricMetadata `protobuf:"bytes,1,opt,name=metadata,proto3,oneof"`
 }
 
 type MetricMetadataResponse_Warning struct {
-	// / warning is considered an information piece in place of series for warning purposes.
-	// / It is used to warn metadata API users about suspicious cases or partial response (if enabled).
+	/// warning is considered an information piece in place of series for warning purposes.
+	/// It is used to warn metadata API users about suspicious cases or partial response (if enabled).
 	Warning string `protobuf:"bytes,2,opt,name=warning,proto3,oneof"`
 }
 

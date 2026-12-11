@@ -13,7 +13,8 @@ smoke test additionally needs `thanos`, `curl`, `jq`, and Python 3 on your `PATH
 | `make smoke` | Checks live queries and shipped blocks against a real VictoriaMetrics and Thanos |
 | `make e2e` | Ships synthetic data and checks that Thanos can compact, downsample, and verify the blocks |
 | `make shardcheck` | Compares the bridge's sharding hash with Thanos' implementation on random inputs |
-| `make proto` | Regenerates `pkg/thanospb` from Thanos' `.proto` files |
+| `make proto` | Regenerates `pkg/thanospb` from the `.proto` files of the Thanos version pinned in `hack/gen-thanospb.sh`, with the generator versions pinned in the Makefile |
+| `make proto-check` | Runs `make proto` and fails if the result differs from the committed code |
 | `make linux` | Cross-compiles Linux binaries for `amd64` and `arm64` |
 | `make image` | Builds a container image for the host architecture |
 | `make push REGISTRY=ghcr.io/<you> TAG=<tag>` | Builds and pushes a multi-architecture image |
@@ -53,6 +54,7 @@ downsampling. It then verifies the bucket and checks that every sample arrived.
 [GitHub Actions](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`:
 
 - `go vet` and the race-enabled tests,
+- `make proto-check`, so the generated protobuf code always matches its sources and generators,
 - the smoke test against single-node (plaintext gRPC) and cluster (mutual TLS), and
 - the native export check against older VictoriaMetrics releases.
 
@@ -86,6 +88,7 @@ as its notes.
 | `pkg/verify` | The differential fuzzer and query checks of `verify` |
 | `pkg/tlsconfig` | gRPC TLS with certificate reloading |
 | `pkg/thanospb` | Go code generated from Thanos' `.proto` files |
+| `internal/logging` | The `log/slog` logger (logfmt), and an adapter for libraries that take a go-kit logger |
 | `internal/nativetest` | A native export encoder for tests |
 | `test/` | The smoke and end-to-end scripts |
 | `hack/` | Code generation and the sharding cross-check |

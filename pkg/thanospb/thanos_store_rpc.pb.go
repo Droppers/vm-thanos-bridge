@@ -774,27 +774,27 @@ type isSeriesResponse_Result interface {
 }
 
 type SeriesResponse_Series struct {
-	// / series contains 1 response series. The series labels are sorted by name.
+	/// series contains 1 response series. The series labels are sorted by name.
 	Series *Series `protobuf:"bytes,1,opt,name=series,proto3,oneof"`
 }
 
 type SeriesResponse_Warning struct {
-	// / warning is considered an information piece in place of series for warning purposes.
-	// / It is used to warn store API user about suspicious cases or partial response (if enabled).
+	/// warning is considered an information piece in place of series for warning purposes.
+	/// It is used to warn store API user about suspicious cases or partial response (if enabled).
 	Warning string `protobuf:"bytes,2,opt,name=warning,proto3,oneof"`
 }
 
 type SeriesResponse_Hints struct {
-	// / hints is an opaque data structure that can be used to carry additional information from
-	// / the store. The content of this field and whether it's supported depends on the
-	// / implementation of a specific store. It's also implementation specific if it's allowed that
-	// / multiple SeriesResponse frames contain hints for a single Series() request and how should they
-	// / be handled in such case (ie. merged vs keep the first/last one).
+	/// hints is an opaque data structure that can be used to carry additional information from
+	/// the store. The content of this field and whether it's supported depends on the
+	/// implementation of a specific store. It's also implementation specific if it's allowed that
+	/// multiple SeriesResponse frames contain hints for a single Series() request and how should they
+	/// be handled in such case (ie. merged vs keep the first/last one).
 	Hints *anypb.Any `protobuf:"bytes,3,opt,name=hints,proto3,oneof"`
 }
 
 type SeriesResponse_Batch struct {
-	// / batch is an array of series so more than 1 series can be included in the response
+	/// batch is an array of series so more than 1 series can be included in the response
 	Batch *SeriesBatch `protobuf:"bytes,4,opt,name=batch,proto3,oneof"`
 }
 
@@ -916,9 +916,9 @@ type LabelNamesResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Names    []string               `protobuf:"bytes,1,rep,name=names,proto3" json:"names,omitempty"`
 	Warnings []string               `protobuf:"bytes,2,rep,name=warnings,proto3" json:"warnings,omitempty"`
-	// / hints is an opaque data structure that can be used to carry additional information from
-	// / the store. The content of this field and whether it's supported depends on the
-	// / implementation of a specific store.
+	/// hints is an opaque data structure that can be used to carry additional information from
+	/// the store. The content of this field and whether it's supported depends on the
+	/// implementation of a specific store.
 	Hints         *anypb.Any `protobuf:"bytes,3,opt,name=hints,proto3" json:"hints,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1093,9 +1093,9 @@ type LabelValuesResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Values   []string               `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
 	Warnings []string               `protobuf:"bytes,2,rep,name=warnings,proto3" json:"warnings,omitempty"`
-	// / hints is an opaque data structure that can be used to carry additional information from
-	// / the store. The content of this field and whether it's supported depends on the
-	// / implementation of a specific store.
+	/// hints is an opaque data structure that can be used to carry additional information from
+	/// the store. The content of this field and whether it's supported depends on the
+	/// implementation of a specific store.
 	Hints         *anypb.Any `protobuf:"bytes,3,opt,name=hints,proto3" json:"hints,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

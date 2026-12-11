@@ -30,15 +30,15 @@ const (
 type PartialResponseStrategy int32
 
 const (
-	// / WARN strategy tells server to treat any error that will related to single StoreAPI (e.g missing chunk series because of underlying
-	// / storeAPI is temporarily not available) as warning which will not fail the whole query (still OK response).
-	// / Server should produce those as a warnings field in response.
+	/// WARN strategy tells server to treat any error that will related to single StoreAPI (e.g missing chunk series because of underlying
+	/// storeAPI is temporarily not available) as warning which will not fail the whole query (still OK response).
+	/// Server should produce those as a warnings field in response.
 	PartialResponseStrategy_WARN PartialResponseStrategy = 0
-	// / ABORT strategy tells server to treat any error that will related to single StoreAPI (e.g missing chunk series because of underlying
-	// / storeAPI is temporarily not available) as the gRPC error that aborts the query.
-	// /
-	// / This is especially useful for any rule/alert evaluations on top of StoreAPI which usually does not tolerate partial
-	// / errors.
+	/// ABORT strategy tells server to treat any error that will related to single StoreAPI (e.g missing chunk series because of underlying
+	/// storeAPI is temporarily not available) as the gRPC error that aborts the query.
+	///
+	/// This is especially useful for any rule/alert evaluations on top of StoreAPI which usually does not tolerate partial
+	/// errors.
 	PartialResponseStrategy_ABORT PartialResponseStrategy = 1
 )
 

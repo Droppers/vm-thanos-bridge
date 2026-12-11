@@ -91,9 +91,9 @@ type RulesRequest_Type int32
 
 const (
 	RulesRequest_ALL RulesRequest_Type = 0
-	// / This will make sure strings.ToLower(.String()) will match 'alert' and 'record' values for
-	// / Prometheus HTTP API.
-	// / NOTE: The implementation has to return empty rule groups as well.
+	/// This will make sure strings.ToLower(.String()) will match 'alert' and 'record' values for
+	/// Prometheus HTTP API.
+	/// NOTE: The implementation has to return empty rule groups as well.
 	RulesRequest_ALERT  RulesRequest_Type = 1
 	RulesRequest_RECORD RulesRequest_Type = 2
 )
@@ -294,13 +294,13 @@ type isRulesResponse_Result interface {
 }
 
 type RulesResponse_Group struct {
-	// / group for rule groups. It is up to server implementation to decide how many of those to put here within single frame.
+	/// group for rule groups. It is up to server implementation to decide how many of those to put here within single frame.
 	Group *RuleGroup `protobuf:"bytes,1,opt,name=group,proto3,oneof"`
 }
 
 type RulesResponse_Warning struct {
-	// / warning is considered an information piece in place of series for warning purposes.
-	// / It is used to warn rule API users about suspicious cases or partial response (if enabled).
+	/// warning is considered an information piece in place of series for warning purposes.
+	/// It is used to warn rule API users about suspicious cases or partial response (if enabled).
 	Warning string `protobuf:"bytes,2,opt,name=warning,proto3,oneof"`
 }
 
@@ -629,7 +629,7 @@ func (x *AlertInstance) GetPartialResponseStrategy() PartialResponseStrategy {
 
 type Alert struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// / state returns the maximum state of alert instances for this rule.
+	/// state returns the maximum state of alert instances for this rule.
 	State                     AlertState             `protobuf:"varint,1,opt,name=state,proto3,enum=thanos.AlertState" json:"state,omitempty"`
 	Name                      string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Query                     string                 `protobuf:"bytes,3,opt,name=query,proto3" json:"query,omitempty"`

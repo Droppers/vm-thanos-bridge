@@ -34,22 +34,22 @@ const (
 //
 // / Store represents API against instance that stores XOR encoded values with label set metadata (e.g Prometheus metrics).
 type StoreClient interface {
-	// / Series streams each Series (Labels and chunk/downsampling chunk) for given label matchers and time range.
-	// /
-	// / Series should strictly stream full series after series, optionally split by time. This means that a single frame can contain
-	// / partition of the single series, but once a new series is started to be streamed it means that no more data will
-	// / be sent for previous one.
-	// / Series has to be sorted.
-	// /
-	// / There is no requirements on chunk sorting, however it is recommended to have chunk sorted by chunk min time.
-	// / This heavily optimizes the resource usage on Querier / Federated Queries.
-	// /
-	// / Chunks can span a range larger than the requested min and max time and it is up to the query engine to discard samples
-	// / which fall outside of the query range.
+	/// Series streams each Series (Labels and chunk/downsampling chunk) for given label matchers and time range.
+	///
+	/// Series should strictly stream full series after series, optionally split by time. This means that a single frame can contain
+	/// partition of the single series, but once a new series is started to be streamed it means that no more data will
+	/// be sent for previous one.
+	/// Series has to be sorted.
+	///
+	/// There is no requirements on chunk sorting, however it is recommended to have chunk sorted by chunk min time.
+	/// This heavily optimizes the resource usage on Querier / Federated Queries.
+	///
+	/// Chunks can span a range larger than the requested min and max time and it is up to the query engine to discard samples
+	/// which fall outside of the query range.
 	Series(ctx context.Context, in *SeriesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SeriesResponse], error)
-	// / LabelNames returns all label names constrained by the given matchers.
+	/// LabelNames returns all label names constrained by the given matchers.
 	LabelNames(ctx context.Context, in *LabelNamesRequest, opts ...grpc.CallOption) (*LabelNamesResponse, error)
-	// / LabelValues returns all label values for given label name.
+	/// LabelValues returns all label values for given label name.
 	LabelValues(ctx context.Context, in *LabelValuesRequest, opts ...grpc.CallOption) (*LabelValuesResponse, error)
 }
 
@@ -106,22 +106,22 @@ func (c *storeClient) LabelValues(ctx context.Context, in *LabelValuesRequest, o
 //
 // / Store represents API against instance that stores XOR encoded values with label set metadata (e.g Prometheus metrics).
 type StoreServer interface {
-	// / Series streams each Series (Labels and chunk/downsampling chunk) for given label matchers and time range.
-	// /
-	// / Series should strictly stream full series after series, optionally split by time. This means that a single frame can contain
-	// / partition of the single series, but once a new series is started to be streamed it means that no more data will
-	// / be sent for previous one.
-	// / Series has to be sorted.
-	// /
-	// / There is no requirements on chunk sorting, however it is recommended to have chunk sorted by chunk min time.
-	// / This heavily optimizes the resource usage on Querier / Federated Queries.
-	// /
-	// / Chunks can span a range larger than the requested min and max time and it is up to the query engine to discard samples
-	// / which fall outside of the query range.
+	/// Series streams each Series (Labels and chunk/downsampling chunk) for given label matchers and time range.
+	///
+	/// Series should strictly stream full series after series, optionally split by time. This means that a single frame can contain
+	/// partition of the single series, but once a new series is started to be streamed it means that no more data will
+	/// be sent for previous one.
+	/// Series has to be sorted.
+	///
+	/// There is no requirements on chunk sorting, however it is recommended to have chunk sorted by chunk min time.
+	/// This heavily optimizes the resource usage on Querier / Federated Queries.
+	///
+	/// Chunks can span a range larger than the requested min and max time and it is up to the query engine to discard samples
+	/// which fall outside of the query range.
 	Series(*SeriesRequest, grpc.ServerStreamingServer[SeriesResponse]) error
-	// / LabelNames returns all label names constrained by the given matchers.
+	/// LabelNames returns all label names constrained by the given matchers.
 	LabelNames(context.Context, *LabelNamesRequest) (*LabelNamesResponse, error)
-	// / LabelValues returns all label values for given label name.
+	/// LabelValues returns all label values for given label name.
 	LabelValues(context.Context, *LabelValuesRequest) (*LabelValuesResponse, error)
 	mustEmbedUnimplementedStoreServer()
 }

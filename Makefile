@@ -4,7 +4,7 @@ REGISTRY ?=
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: test bench build linux image push dist proto shardcheck smoke e2e
+.PHONY: test bench build linux image push dist proto-tools proto proto-check shardcheck smoke e2e
 test:
 	go test ./...
 
@@ -38,10 +38,30 @@ dist:
 	done; done
 	cd dist && shasum -a 256 *.tar.gz > checksums.txt
 
-# Regenerate pkg/thanospb from Thanos' .proto files (needs bin/buf, bin/protoc-gen-go, bin/protoc-gen-go-grpc):
-#   GOBIN=$PWD/bin go install github.com/bufbuild/buf/cmd/buf@latest google.golang.org/protobuf/cmd/protoc-gen-go@latest google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
-proto:
+# Code generators for make proto, pinned so the generated code is reproducible (make proto-check).
+# Generated code keeps working with newer protobuf and gRPC runtimes, so these only need bumping
+# when regenerating anyway.
+BUF_VERSION                ?= v1.76.0
+PROTOC_GEN_GO_VERSION      ?= v1.36.12
+PROTOC_GEN_GO_GRPC_VERSION ?= v1.6.2
+
+proto-tools:
+	GOBIN=$(CURDIR)/bin go install github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
+	GOBIN=$(CURDIR)/bin go install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION)
+	GOBIN=$(CURDIR)/bin go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@$(PROTOC_GEN_GO_GRPC_VERSION)
+
+# Regenerate pkg/thanospb from the pinned Thanos version's .proto files (see hack/gen-thanospb.sh).
+proto: proto-tools
 	./hack/gen-thanospb.sh
+
+# Fail if the committed generated code differs from what make proto produces (CI).
+proto-check: proto
+	@changes=$$(git status --porcelain -- proto pkg/thanospb buf.gen.yaml); \
+	if [ -n "$$changes" ]; then \
+	  echo "$$changes"; git --no-pager diff --stat -- proto pkg/thanospb buf.gen.yaml; \
+	  echo "The generated code differs from what make proto produces: run make proto and commit the result."; \
+	  exit 1; \
+	fi; echo "Generated code is up to date."
 
 # Cross-check the shard hash against Thanos' implementation (separate module, imports Thanos).
 shardcheck:

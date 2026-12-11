@@ -32,8 +32,8 @@ const (
 //
 // / Rules represents API that is responsible for gathering rules and their statuses.
 type RulesClient interface {
-	// / Rules has info for all rules.
-	// / Returned rules are expected to include external labels.
+	/// Rules has info for all rules.
+	/// Returned rules are expected to include external labels.
 	Rules(ctx context.Context, in *RulesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[RulesResponse], error)
 }
 
@@ -70,8 +70,8 @@ type Rules_RulesClient = grpc.ServerStreamingClient[RulesResponse]
 //
 // / Rules represents API that is responsible for gathering rules and their statuses.
 type RulesServer interface {
-	// / Rules has info for all rules.
-	// / Returned rules are expected to include external labels.
+	/// Rules has info for all rules.
+	/// Returned rules are expected to include external labels.
 	Rules(*RulesRequest, grpc.ServerStreamingServer[RulesResponse]) error
 	mustEmbedUnimplementedRulesServer()
 }
