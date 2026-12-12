@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="docs/assets/vm-thanos.svg" alt="VictoriaMetrics → vm-thanos-bridge → Thanos" width="420">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Droppers/vm-thanos-bridge/actions/workflows/ci.yml"><img src="https://github.com/Droppers/vm-thanos-bridge/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/Droppers/vm-thanos-bridge/releases/latest"><img src="https://img.shields.io/github/v/release/Droppers/vm-thanos-bridge" alt="Latest release"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/Droppers/vm-thanos-bridge" alt="Go version"></a>
+  <a href="https://github.com/Droppers/vm-thanos-bridge/pkgs/container/vm-thanos-bridge"><img src="https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&amp;logoColor=white" alt="Container image on ghcr.io"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Droppers/vm-thanos-bridge" alt="License"></a>
+</p>
+
 # vm-thanos-bridge
 
 A Thanos sidecar for VictoriaMetrics. Replace Prometheus with VictoriaMetrics
