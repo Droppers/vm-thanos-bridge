@@ -31,9 +31,9 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Release notes from CHANGELOG.md
+        # Joins wrapped lines: GitHub renders every line break in release notes.
         run: |
-          awk -v v="${VERSION#v}" '/^## \[/ { f = (index($0, "## [" v "]") == 1); next } f' CHANGELOG.md > release-notes.md
-          if ! grep -q '[^[:space:]]' release-notes.md; then
+          if ! python3 hack/release-notes.py "${VERSION#v}" < CHANGELOG.md > release-notes.md; then
             echo "::error::CHANGELOG.md has no section '## [${VERSION#v}]'"
             exit 1
           fi
