@@ -11,14 +11,13 @@ package vm
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -269,71 +268,14 @@ func ParseExportFormat(s string) (ExportFormat, error) {
 	return "", fmt.Errorf("unknown export format %q (json or native)", s)
 }
 
-// ExportWindowSharded exports every series in [startMs, endMs] in `shards`
-// sequential requests, each covering the metric names whose hash falls into
-// that shard. VictoriaMetrics' memory during an export grows with the number
-// of series it has to resolve per request, so sharding bounds it. Shards are
-// disjoint (a series has exactly one name). Both formats stream storage
-// blocks, so series may arrive in fragments, and samples outside the range can
-// be included.
-func (c *Client) ExportWindowSharded(ctx context.Context, startMs, endMs int64, shards int, format ExportFormat, fn func(*Series) error) error {
-	export := c.ExportFragments
+// ExportWindow streams all series for [startMs, endMs] in one request. Both
+// formats can deliver fragments; the native export can include samples outside
+// the range, which the block builder clips.
+func (c *Client) ExportWindow(ctx context.Context, startMs, endMs int64, format ExportFormat, fn func(*Series) error) error {
 	if format == FormatNative {
-		export = c.ExportNative
+		return c.ExportNative(ctx, []string{AllSeriesSelector}, startMs, endMs, fn)
 	}
-	if shards <= 1 {
-		return export(ctx, []string{AllSeriesSelector}, startMs, endMs, fn)
-	}
-	names, err := c.LabelValues(ctx, "__name__", nil, startMs, endMs, 0)
-	if err != nil {
-		return fmt.Errorf("list metric names: %w", err)
-	}
-	groups := make([][]string, shards)
-	for _, n := range names {
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(n))
-		g := int(h.Sum32() % uint32(shards))
-		groups[g] = append(groups[g], regexp.QuoteMeta(n))
-	}
-	for _, g := range groups {
-		if len(g) == 0 {
-			continue
-		}
-		var b strings.Builder
-		b.WriteString(`{__name__=~`)
-		writeQuoted(&b, strings.Join(g, "|"))
-		b.WriteByte('}')
-		if err := export(ctx, []string{b.String()}, startMs, endMs, fn); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// SeriesCount returns the total number of series VictoriaMetrics knows about.
-func (c *Client) SeriesCount(ctx context.Context) (int64, error) {
-	resp, err := c.post(ctx, "/api/v1/series/count", url.Values{})
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, err
-	}
-	var p fastjson.Parser
-	v, err := p.ParseBytes(body)
-	if err != nil {
-		return 0, err
-	}
-	if v.GetBool("isPartial") {
-		return 0, errPartial("/api/v1/series/count")
-	}
-	arr := v.GetArray("data")
-	if len(arr) == 0 {
-		return 0, nil
-	}
-	return arr[0].Int64()
+	return c.ExportFragments(ctx, []string{AllSeriesSelector}, startMs, endMs, fn)
 }
 
 func readLine(r *bufio.Reader, buf []byte) ([]byte, error) {
@@ -484,45 +426,110 @@ func errPartial(path string) error {
 
 // SeriesLabels returns label sets of series matching the selectors in the time range.
 func (c *Client) SeriesLabels(ctx context.Context, selectors []string, startMs, endMs int64, limit int) ([]labels.Labels, error) {
+	var out []labels.Labels
+	if err := c.StreamSeriesLabels(ctx, selectors, startMs, endMs, limit, func(l labels.Labels) error {
+		out = append(out, l)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// StreamSeriesLabels reads the label sets one at a time. The caller must handle
+// an error even after receiving labels, since status fields can follow data.
+func (c *Client) StreamSeriesLabels(ctx context.Context, selectors []string, startMs, endMs int64, limit int, emit func(labels.Labels) error) error {
 	form := timeForm(selectors, startMs, endMs, limit)
 	resp, err := c.post(ctx, "/api/v1/series", form)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	d := json.NewDecoder(resp.Body)
+	start, err := d.Token()
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("parse series response: %w", err)
 	}
-	var p fastjson.Parser
-	v, err := p.ParseBytes(body)
-	if err != nil {
-		return nil, fmt.Errorf("parse series response: %w", err)
+	if start != json.Delim('{') {
+		return errors.New("parse series response: expected an object")
 	}
-	if st := string(v.GetStringBytes("status")); st != "success" {
-		return nil, fmt.Errorf("series: status %q: %s", st, v.GetStringBytes("error"))
-	}
-	if v.GetBool("isPartial") {
-		return nil, errPartial("/api/v1/series")
-	}
-	data := v.GetArray("data")
-	out := make([]labels.Labels, 0, len(data))
-	sb := newScratch()
-	for _, item := range data {
-		obj, err := item.Object()
+	var status, message string
+	var partial bool
+	for d.More() {
+		key, err := d.Token()
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("parse series response: %w", err)
+		}
+		switch key {
+		case "status":
+			err = d.Decode(&status)
+		case "error":
+			err = d.Decode(&message)
+		case "isPartial":
+			err = d.Decode(&partial)
+		case "data":
+			err = readSeriesLabelData(d, emit)
+		default:
+			var unused json.RawMessage
+			err = d.Decode(&unused)
+		}
+		if err != nil {
+			return fmt.Errorf("parse series response: %w", err)
+		}
+	}
+	if _, err := d.Token(); err != nil { // closing brace
+		return fmt.Errorf("parse series response: %w", err)
+	}
+	var extra json.RawMessage
+	if err := d.Decode(&extra); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected data after response")
+		}
+		return fmt.Errorf("parse series response: %w", err)
+	}
+	if status != "success" {
+		return fmt.Errorf("series: status %q: %s", status, message)
+	}
+	if partial {
+		return errPartial("/api/v1/series")
+	}
+	return nil
+}
+
+func readSeriesLabelData(d *json.Decoder, emit func(labels.Labels) error) error {
+	start, err := d.Token()
+	if err != nil {
+		return err
+	}
+	if start == nil { // null is an empty result
+		return nil
+	}
+	if start != json.Delim('[') {
+		return errors.New("expected a series array")
+	}
+	sb := labels.NewScratchBuilder(32)
+	m := make(map[string]string)
+	for d.More() {
+		clear(m)
+		if err := d.Decode(&m); err != nil {
+			return err
+		}
+		if m == nil {
+			return errors.New("expected a label set")
 		}
 		sb.Reset()
-		obj.Visit(func(k []byte, lv *fastjson.Value) {
-			if vb := lv.GetStringBytes(); len(vb) > 0 {
-				sb.Add(yolo(k), yolo(vb))
+		for k, v := range m {
+			if v != "" {
+				sb.Add(k, v)
 			}
-		})
+		}
 		sb.Sort()
-		out = append(out, sb.Labels())
+		if err := emit(sb.Labels()); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	_, err = d.Token() // closing bracket
+	return err
 }
 
 // LabelNames returns label names of series matching the selectors (all series if none).

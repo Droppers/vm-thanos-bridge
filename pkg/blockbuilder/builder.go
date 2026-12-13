@@ -104,7 +104,7 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 
 	// Phase 1: ingest (encode + buffer/spill sorted runs).
 	t0 := time.Now()
-	sorter := extsort.New(runDir, opts.RunBufferBytes, true)
+	sorter := extsort.NewWithContext(ctx, runDir, opts.RunBufferBytes, true)
 	sorter.ChunkWindow = maxt - mint // chunks are cut exactly like the StoreAPI cuts them for this window
 	add := func(lbls labels.Labels, ts []int64, vs []float64) error {
 		return sorter.Add(extsort.Record{Labels: lbls, Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, sorter.ChunkWindow)})

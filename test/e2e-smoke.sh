@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify the same samples through the live bridge and through Thanos Store Gateway.
+# Verify samples through the live bridge, Store Gateway, and both during handoff.
 # VM_MODE=single (default) runs VictoriaMetrics single-node; VM_MODE=cluster runs vmstorage x2,
 # vminsert and vmselect, and points the bridge at vmselect.
 # GRPC_TLS=1 serves the bridge's gRPC with mutual TLS; Thanos Query connects with a client certificate.
@@ -47,6 +47,7 @@ single)
   vm_url="http://$(docker port "$vm" 8428/tcp)"
   health_url="$vm_url/health"
   import_url="$vm_url/api/v1/import"
+  write_url="$vm_url/api/v1/write"
   flush_url="$vm_url/internal/force_flush"
   ;;
 cluster)
@@ -68,6 +69,7 @@ cluster)
   vm_url="$select_root/select/0/prometheus"
   health_url="$select_root/health"
   import_url="http://$(docker port "$insert" 8480/tcp)/insert/0/prometheus/api/v1/import"
+  write_url="${import_url%/import}/write"
   flush_url= # vmstorage makes new data searchable within seconds
   wait_for 'vminsert health' curl -fs --max-time 2 -o /dev/null "http://$(docker port "$insert" 8480/tcp)/health"
   ;;
@@ -94,31 +96,33 @@ wait_for 'synthetic data visible in VictoriaMetrics' flush_ready
 # The native export decodes to exactly what the JSON export returns, and Series() gives
 # identical chunks with both.
 VMBRIDGE_TEST_VM_URL="$vm_url" VMBRIDGE_TEST_IMPORT_URL="$import_url" VMBRIDGE_TEST_FLUSH_URL="$flush_url" \
-  go test -count=1 -run 'TestNativeMatchesJSONLive|TestSeriesNativeMatchesJSONLive' -v ./pkg/vm ./pkg/store | grep -E '^(--- |ok|FAIL)|native_test|live_test'
+  VMBRIDGE_TEST_HANDOFF_START="$((start*1000))" VMBRIDGE_TEST_WRITE_URL="$write_url" \
+  go test -count=1 -run 'TestNativeMatchesJSONLive|TestSeriesNativeMatchesJSONLive|TestHandoffStaleMarkerLive' -v ./pkg/vm ./pkg/store
 
 ports=$(python3 - <<'PY'
 import socket
 from contextlib import ExitStack
 
 with ExitStack() as stack:
-    sockets = [stack.enter_context(socket.socket()) for _ in range(5)]
+    sockets = [stack.enter_context(socket.socket()) for _ in range(6)]
     for sock in sockets:
         sock.bind(("127.0.0.1", 0))
     print(*(sock.getsockname()[1] for sock in sockets))
 PY
 )
-read -r bridge_grpc bridge_http gateway_grpc live_http bucket_http <<< "$ports"
+read -r bridge_grpc bridge_http gateway_grpc live_http bucket_http overlap_http <<< "$ports"
 
 mkdir "$work/bucket"
 printf 'type: FILESYSTEM\nconfig:\n  directory: "%s/bucket"\n' "$work" > "$work/bucket.yaml"
-bridge_tls=() query_tls=()
+bridge_tls=() gateway_tls=() query_tls=()
 if [[ -n "$grpc_tls" ]]; then
   go run ./hack/gencerts -dir "$work/tls"
   bridge_tls=(--grpc.tls-cert="$work/tls/server.crt" --grpc.tls-key="$work/tls/server.key" --grpc.tls-client-ca="$work/tls/ca.crt")
+  gateway_tls=(--grpc-server-tls-cert="$work/tls/server.crt" --grpc-server-tls-key="$work/tls/server.key" --grpc-server-tls-client-ca="$work/tls/ca.crt")
   query_tls=(--grpc-client-tls-secure --grpc-client-tls-ca="$work/tls/ca.crt"
     --grpc-client-tls-cert="$work/tls/client.crt" --grpc-client-tls-key="$work/tls/client.key")
 fi
-bin/vm-thanos-bridge run --vm.url="$vm_url" --label=cluster=ci \
+bin/vm-thanos-bridge run --vm.url="$vm_url" --label=cluster=ci --label=replica=bridge-0 --replica-label=replica \
   --grpc.address="127.0.0.1:$bridge_grpc" --http.address="127.0.0.1:$bridge_http" ${bridge_tls[@]+"${bridge_tls[@]}"} \
   --shipper.dir="$work/shipper" --shipper.initial-backfill=4h --shipper.upload-delay=0s \
   --shipper.interval=1s --objstore.config-file="$work/bucket.yaml" >"$work/bridge.log" 2>&1 &
@@ -127,19 +131,21 @@ wait_for 'bridge readiness' curl -fs --max-time 2 -o /dev/null "http://127.0.0.1
 
 # Use separate Queriers so the live endpoint can't mask missing data in the bucket.
 check_query() {
-  curl -fs --max-time 2 -G "http://127.0.0.1:$1/api/v1/query" \
+  local port=$1 at=${2:-$((start+2))} expected_a=${3:-10} dedup=${4:-true}
+  curl -fs --max-time 2 -G "http://127.0.0.1:$port/api/v1/query" \
     --data-urlencode 'query=sum_over_time(vmbridge_ci_smoke{cluster="ci"}[10s])' \
-    --data-urlencode "time=$((start+2))" --data-urlencode 'partial_response=false' \
-    > "$work/query.log" && jq -e '
+    --data-urlencode "time=$at" --data-urlencode "dedup=$dedup" --data-urlencode 'partial_response=false' \
+    > "$work/query.log" && jq -e --arg expected_a "$expected_a" --argjson dedup "$dedup" '
       .status == "success" and ((.warnings // []) | length == 0) and
-      ([.data.result[] | [.metric.instance, .value[1]]] | sort) == [["a", "10"], ["b", "10"]]
+      all(.data.result[]; .metric.replica == (if $dedup then null else "bridge-0" end)) and
+      ([.data.result[] | [.metric.instance, .value[1]]] | sort) == [["a", $expected_a], ["b", "10"]]
     ' "$work/query.log" >/dev/null
 }
 query_store() {
   local name=$1 http_port=$2 grpc_port=$3
   shift 3
   thanos query --http-address="127.0.0.1:$http_port" --grpc-address=127.0.0.1:0 \
-    --endpoint="127.0.0.1:$grpc_port" "$@" >"$work/$name.log" 2>&1 &
+    --query.replica-label=replica --endpoint="127.0.0.1:$grpc_port" "$@" >"$work/$name.log" 2>&1 &
   pids+=("$!")
   wait_for "$name returned both series with complete samples" check_query "$http_port"
   echo "$name: verified both series"
@@ -150,14 +156,39 @@ query_store 'live-query' "$live_http" "$bridge_grpc" ${query_tls[@]+"${query_tls
 check_block() {
   local file
   for file in "$work"/bucket/*/meta.json; do
-    if [[ -f "$file" ]] && jq -e '.stats.numSamples == 4 and .stats.numSeries == 2' "$file" >/dev/null; then
+    if [[ -f "$file" ]] && jq -e '.stats.numSamples == 5 and .stats.numSeries == 2' "$file" >/dev/null; then
       return 0
     fi
   done
   return 1
 }
-wait_for 'shipped block with all four samples' check_block
+wait_for 'shipped block with four values and the stale marker' check_block
 thanos store --grpc-address="127.0.0.1:$gateway_grpc" --http-address=127.0.0.1:0 \
-  --data-dir="$work/gateway" --objstore.config-file="$work/bucket.yaml" >"$work/gateway.log" 2>&1 &
+  --data-dir="$work/gateway" --objstore.config-file="$work/bucket.yaml" \
+  ${gateway_tls[@]+"${gateway_tls[@]}"} >"$work/gateway.log" 2>&1 &
 pids+=("$!")
-query_store 'bucket-query' "$bucket_http" "$gateway_grpc"
+query_store 'bucket-query' "$bucket_http" "$gateway_grpc" ${query_tls[@]+"${query_tls[@]}"}
+
+thanos query --http-address="127.0.0.1:$overlap_http" --grpc-address=127.0.0.1:0 \
+  --query.replica-label=replica \
+  --endpoint="127.0.0.1:$bridge_grpc" --endpoint="127.0.0.1:$gateway_grpc" \
+  ${query_tls[@]+"${query_tls[@]}"} >"$work/overlap.log" 2>&1 &
+pids+=("$!")
+overlap_ready() {
+  curl -fs --max-time 2 "http://127.0.0.1:$overlap_http/api/v1/stores" | jq -e \
+    --arg bridge "127.0.0.1:$bridge_grpc" --arg gateway "127.0.0.1:$gateway_grpc" \
+    '[.data[][] | select(.lastError == null) | .name] | sort == ([$bridge, $gateway] | sort)' >/dev/null
+}
+wait_for 'both handoff endpoints discovered' overlap_ready
+wait_for 'combined query matches live and bucket results before the late write' check_query "$overlap_http"
+echo 'overlap-query: verified unchanged results with non-default replica label'
+
+# Add a late sample to one shipped series. Query must handle the overlapping,
+# non-identical chunks without double counting.
+printf '{"metric":{"__name__":"vmbridge_ci_smoke","instance":"a"},"values":[5],"timestamps":[%d]}\n' \
+  "$(( (start+3)*1000 ))" | curl -fsS --max-time 10 --data-binary @- "$import_url"
+if [[ -n "$flush_url" ]]; then curl -fsS --max-time 2 -o /dev/null -X POST "$flush_url"; fi
+# Check the same-label chunk merge independently of Query's replica dedup
+# algorithm: penalty dedup can prefer a replica missing the late sample.
+wait_for 'combined query includes late sample without double counting' check_query "$overlap_http" "$((start+3))" 15 false
+echo 'overlap-query: verified late sample and no double counting'

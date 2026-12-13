@@ -124,7 +124,6 @@ expected block size plus 1 GiB, and add room for the spill files of large querie
 | Less concurrent load on VictoriaMetrics from queries | A lower `--store.max-concurrent-series` |
 | Less waiting for export slots | A higher `--store.max-concurrent-series` |
 | Fewer spills for large query results | A higher `--store.sort-buffer-mb` |
-| Lower VictoriaMetrics memory during block builds (JSON export) | A lower `--shipper.series-per-shard` |
 | Replicas not building at the same time | `--shipper.stagger-per-ordinal=30m` |
 | Fewer fragments to sort on VictoriaMetrics instances with many CPUs | A higher `--shipper.coalesce-samples` |
 | Fewer spilled runs during builds | A higher `--shipper.run-buffer-mb` |

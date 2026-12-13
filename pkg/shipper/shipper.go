@@ -60,10 +60,6 @@ type Options struct {
 	ExternalLabels   labels.Labels
 	ReplicaLabels    []string // external label names Thanos deduplicates on (e.g. prometheus_replica)
 	ScanBucket       bool     // scan bucket metas on start to avoid overlapping uploads
-	// ExportShards splits each window export by metric name to bound
-	// VictoriaMetrics' memory. 0 = auto (about SeriesPerShard series each).
-	ExportShards   int
-	SeriesPerShard int
 	// CoalesceSamples: see blockbuilder.Options.
 	CoalesceSamples int
 	// ExportFormat for window exports (default native). If a native export
@@ -84,7 +80,7 @@ const (
 	statusCovered   = "covered-in-bucket"
 	statusAbandoned = "abandoned"
 
-	stateVersion = 2
+	stateVersion = 3
 )
 
 type windowState struct {
@@ -95,15 +91,20 @@ type windowState struct {
 	UploadedAt int64 `json:"uploaded_at,omitempty"`
 }
 
+type stateIdentity struct {
+	ExternalLabels  string `json:"external_labels"`
+	BlockDurationMS int64  `json:"block_duration_ms"`
+}
+
 type state struct {
-	Version int `json:"version"`
+	Version      int           `json:"version"`
+	Identity     stateIdentity `json:"identity"`
+	BucketMarker string        `json:"bucket_marker"`
 	// Floor is the first window start (ms) this shipper is responsible for.
 	Floor   int64                  `json:"floor"`
 	Windows map[string]windowState `json:"windows"`
 	// Inflight maps window start to the ULID being uploaded (crash/lost-response recovery).
 	Inflight map[string]string `json:"inflight,omitempty"`
-	// Shipped is the version 1 format, migrated on load.
-	Shipped map[string]string `json:"shipped,omitempty"`
 }
 
 func (st state) clone() state {
@@ -116,13 +117,15 @@ func (st state) clone() state {
 	if c.Inflight == nil {
 		c.Inflight = map[string]string{}
 	}
-	c.Shipped = nil
 	return c
 }
 
 // interval is a time range covered by a block in the bucket. created is when
 // it became available there (ms).
-type interval struct{ mint, maxt, created int64 }
+type interval struct {
+	mint, maxt, created int64
+	sameStreamBlock     string // ULID if the block has exactly our external labels
+}
 
 // attempt is the in-memory retry state of a window.
 type attempt struct {
@@ -145,12 +148,12 @@ type Shipper struct {
 	bkt    objstore.Bucket
 	opts   Options
 
-	mu         sync.Mutex
-	st         state
-	resetFloor bool // state was unusable and reset: start from the catch-up cutoff
-	covered    []interval
-	lastSeries int64
-	attempts   map[int64]*attempt
+	mu             sync.Mutex
+	st             state
+	bucketVerified bool       // state cannot authorize a query handoff until the destination is checked
+	resetFloor     bool       // state was unusable and reset: start from the catch-up cutoff
+	covered        []interval // sorted startup snapshot, only used by the shipping loop
+	attempts       map[int64]*attempt
 	// Object storage backoff: after a bucket error nothing is built or uploaded
 	// until bucketRetryAt (a storage outage must not make the shipper build
 	// every pending window and keep all those blocks on disk).
@@ -251,9 +254,14 @@ func (s *Shipper) statePath() string { return filepath.Join(s.opts.Dir, "vmbridg
 // loadState reads the state file. A file that cannot be used (corrupt, or
 // written by a newer version) is moved aside: the shipper then starts over from
 // the catch-up cutoff and relies on the bucket scan, which is replica-aware and
-// fails closed, to skip what is already uploaded.
+// fails closed, to skip what is already uploaded. Older state and state without
+// a bucket binding are rejected without changing the file.
 func (s *Shipper) loadState() error {
-	s.st = state{Version: stateVersion}.clone()
+	identity := stateIdentity{
+		ExternalLabels:  s.opts.ExternalLabels.String(),
+		BlockDurationMS: s.dur(),
+	}
+	s.st = state{Version: stateVersion, Identity: identity}.clone()
 	b, err := os.ReadFile(s.statePath())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -277,16 +285,53 @@ func (s *Shipper) loadState() error {
 		s.resetFloor = true
 		return nil
 	}
-	st = st.clone()
-	for k, v := range st.Shipped { // version 1
-		ws := windowState{Status: v}
-		if _, err := ulid.Parse(v); err == nil {
-			ws = windowState{Status: statusUploaded, ULID: v}
-		}
-		st.Windows[k] = ws
+	if st.Version < stateVersion || st.BucketMarker == "" {
+		return fmt.Errorf("%s has no supported bucket binding (state version %d); keep the old directory and use a new --shipper.dir with --shipper.scan-bucket enabled", s.statePath(), st.Version)
 	}
-	st.Version = stateVersion
-	s.st = st
+	if st.Identity != identity {
+		return fmt.Errorf("%s belongs to a different external label set or block duration; use a different --shipper.dir for a new stream", s.statePath())
+	}
+	s.st = st.clone()
+	return nil
+}
+
+const bucketMarkerPrefix = "vmbridge-state/"
+
+// ensureBucket verifies the actual bucket and prefix, independently of how
+// the credentials or client config were supplied. Prepare and Sync run serially.
+func (s *Shipper) ensureBucket(ctx context.Context) error {
+	s.mu.Lock()
+	verified, marker := s.bucketVerified, s.st.BucketMarker
+	s.mu.Unlock()
+	if verified {
+		return nil
+	}
+	if marker == "" {
+		marker = ulid.Make().String()
+		// Publish the marker first. A crash before the local write can leave
+		// an unused marker, but never a state file pointing to a missing one.
+		if err := s.bkt.Upload(ctx, bucketMarkerPrefix+marker, strings.NewReader("vm-thanos-bridge\n")); err != nil {
+			return fmt.Errorf("write shipper state marker: %w", err)
+		}
+		if err := s.update(func(st *state) { st.BucketMarker = marker }); err != nil {
+			return err
+		}
+	} else {
+		if _, err := ulid.ParseStrict(marker); err != nil {
+			return fmt.Errorf("invalid bucket marker in %s: %w", s.statePath(), err)
+		}
+		name := bucketMarkerPrefix + marker
+		found, err := s.bkt.Exists(ctx, name)
+		if err != nil {
+			return fmt.Errorf("check shipper state marker %s: %w", name, err)
+		}
+		if !found {
+			return fmt.Errorf("shipper state marker %s is missing from the configured bucket/prefix; check the destination, or use a different --shipper.dir for a new stream", name)
+		}
+	}
+	s.mu.Lock()
+	s.bucketVerified = true
+	s.mu.Unlock()
 	return nil
 }
 
@@ -350,6 +395,9 @@ func floorTo(ms, step int64) int64 {
 // interrupted, local cleanup, in-flight reconciliation and the bucket scan. Run
 // calls it; it is exported for tests.
 func (s *Shipper) Prepare(ctx context.Context) error {
+	if err := s.ensureBucket(ctx); err != nil {
+		return err
+	}
 	keep := s.adoptKeptBlocks()
 	if err := blockbuilder.CleanupWorkDirs(s.opts.Dir, func(name string) bool { return keep[name] }); err != nil {
 		s.logger.Warn("cleanup of old build dirs failed", "err", err)
@@ -468,7 +516,7 @@ func (s *Shipper) reconcileInflight(ctx context.Context) error {
 		if err != nil {
 			continue
 		}
-		if _, err := s.reconcileOne(ctx, ms, id); err != nil {
+		if _, err := s.reconcileOne(ctx, ms, id, true); err != nil {
 			return err
 		}
 	}
@@ -476,11 +524,10 @@ func (s *Shipper) reconcileInflight(ctx context.Context) error {
 }
 
 // reconcileOne resolves an in-flight upload: a block whose meta.json exists is
-// complete (the window is marked uploaded). Otherwise, if the block is still
-// kept locally, the entry stays and its upload resumes; anything else is a
-// partial upload and is deleted. An error means the outcome is unknown; the
-// entry is kept.
-func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (complete bool, err error) {
+// complete (the window is marked uploaded). Otherwise, a kept block can resume
+// if resumeKept is true; a superseded or unresumable partial is deleted. An
+// error means the entry is kept for another attempt.
+func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string, resumeKept bool) (complete bool, err error) {
 	k := key(mint)
 	id, perr := ulid.Parse(idStr)
 	if perr != nil {
@@ -491,12 +538,11 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 		return false, err
 	}
 	if !complete {
-		if s.hasKeptBlock(mint, idStr) {
+		if resumeKept && s.hasKeptBlock(mint, idStr) {
 			return false, nil // the next sync resumes its upload
 		}
 		if err := blockbuilder.DeletePartial(ctx, s.bkt, id); err != nil {
-			// Not a block without meta.json, so no duplicate; the compactor cleans it up eventually.
-			s.logger.Warn("could not delete partial upload", "ulid", idStr, "err", err)
+			return false, fmt.Errorf("delete partial upload %s: %w", idStr, err)
 		}
 		return false, s.update(func(st *state) { delete(st.Inflight, k) })
 	}
@@ -507,9 +553,6 @@ func (s *Shipper) reconcileOne(ctx context.Context, mint int64, idStr string) (c
 	}); err != nil {
 		return false, err
 	}
-	s.mu.Lock()
-	s.covered = append(s.covered, interval{mint, mint + s.dur(), now})
-	s.mu.Unlock()
 	s.dropAttempt(mint) // a kept block is not needed any more
 	s.windows.WithLabelValues("recovered").Inc()
 	s.logger.Info("in-flight upload was complete, window marked shipped", "ulid", idStr)
@@ -543,6 +586,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 		return fmt.Errorf("iter bucket: %w", err)
 	}
 	dedupLabels := s.withoutReplicaLabels(s.opts.ExternalLabels)
+	horizon := floorTo(s.now()-s.opts.Retention.Milliseconds(), s.dur())
 
 	var (
 		mu       sync.Mutex
@@ -579,8 +623,8 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 				fail(err)
 				return
 			}
-			if m.Thanos.Downsample.Resolution != 0 {
-				return // downsampled data doesn't replace raw data
+			if m.MaxTime <= horizon || m.Thanos.Downsample.Resolution != 0 {
+				return // only recent raw data can cover a window we would build
 			}
 			bl := labels.FromMap(m.Thanos.Labels)
 			ours := labels.Equal(bl, s.opts.ExternalLabels)
@@ -599,16 +643,21 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 				marked++
 				return
 			}
-			covered = append(covered, interval{m.MinTime, m.MaxTime, int64(ulid.MustParse(id).Time())})
+			iv := interval{mint: m.MinTime, maxt: m.MaxTime, created: int64(ulid.MustParse(id).Time())}
+			if ours {
+				iv.sameStreamBlock = id
+			}
+			covered = append(covered, iv)
 		}(id)
 	}
 	wg.Wait()
 	if firstErr != nil {
 		return firstErr
 	}
-	s.mu.Lock()
+	slices.SortFunc(covered, func(a, b interval) int {
+		return cmp.Or(cmp.Compare(a.mint, b.mint), cmp.Compare(b.maxt, a.maxt), cmp.Compare(a.created, b.created))
+	})
 	s.covered = covered
-	s.mu.Unlock()
 	s.logger.Info("bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "marked_for_deletion", marked,
 		"took", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -633,35 +682,28 @@ func (s *Shipper) isDedupOf(bl, dedupLabels labels.Labels) bool {
 }
 
 // coverage reports whether [mint, maxt) is entirely covered by blocks in the
-// bucket, and when the newest of the covering blocks became available.
-func (s *Shipper) coverage(mint, maxt int64) (bool, int64) {
-	s.mu.Lock()
-	ivs := slices.Clone(s.covered)
-	s.mu.Unlock()
-	slices.SortFunc(ivs, func(a, b interval) int {
-		switch {
-		case a.mint < b.mint:
-			return -1
-		case a.mint > b.mint:
-			return 1
+// bucket, and when the newest of the covering blocks became available. If
+// coverage is incomplete, conflict identifies an overlapping same-stream block.
+func (s *Shipper) coverage(mint, maxt int64) (full bool, created int64, conflict string) {
+	cur := mint
+	for _, iv := range s.covered {
+		if iv.mint >= maxt {
+			break
 		}
-		return 0
-	})
-	cur, created := mint, int64(0)
-	for _, iv := range ivs {
-		if iv.maxt <= cur {
+		if iv.maxt <= mint {
 			continue
 		}
-		if iv.mint > cur {
-			return false, 0
+		conflict = cmp.Or(conflict, iv.sameStreamBlock)
+		if iv.mint > cur || iv.maxt <= cur {
+			continue // a gap blocks full coverage, but keep looking for overlaps
 		}
 		cur = iv.maxt
 		created = max(created, iv.created)
 		if cur >= maxt {
-			return true, created
+			return true, created, ""
 		}
 	}
-	return cur >= maxt, created
+	return false, 0, conflict
 }
 
 // windowDone reports whether a window's data no longer needs the StoreAPI.
@@ -699,6 +741,9 @@ func (s *Shipper) OldestUnshipped() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, dur := s.now(), s.dur()
+	if !s.bucketVerified {
+		return now - s.opts.Retention.Milliseconds()
+	}
 	for w := s.firstWindowLocked(now); w+dur <= now; w += dur {
 		ws, ok := s.st.Windows[key(w)]
 		if !s.windowDone(ws, ok, now) {
@@ -754,9 +799,14 @@ func (s *Shipper) dropAttempt(w int64) {
 
 // Sync ships all closed windows that are not shipped yet, oldest first.
 func (s *Shipper) Sync(ctx context.Context) error {
+	if err := s.ensureBucket(ctx); err != nil {
+		return err
+	}
 	now, dur := s.now(), s.dur()
 	lastStart := floorTo(now-(s.opts.UploadDelay+s.opts.ExtraUploadDelay).Milliseconds()-dur, dur)
+	retentionFloor := floorTo(now-s.opts.Retention.Milliseconds(), dur)
 	cutoffOf := func(floor int64) int64 {
+		floor = max(floor, retentionFloor)
 		if s.opts.MaxCatchUp > 0 {
 			return max(floor, floorTo(now-s.opts.MaxCatchUp.Milliseconds(), dur)+dur)
 		}
@@ -769,7 +819,7 @@ func (s *Shipper) Sync(ctx context.Context) error {
 	if needFloor {
 		floor := floorTo(now-s.opts.InitialBackfill.Milliseconds(), dur)
 		if s.resetFloor && s.opts.ScanBucket {
-			floor = cutoffOf(floorTo(now-s.opts.Retention.Milliseconds(), dur))
+			floor = cutoffOf(retentionFloor)
 		}
 		if err := s.update(func(st *state) { st.Floor = floor }); err != nil {
 			return err
@@ -782,7 +832,7 @@ func (s *Shipper) Sync(ctx context.Context) error {
 	// recorded (and counted) instead of silently skipped. They remain served by
 	// the StoreAPI until VictoriaMetrics' retention removes them.
 	var abandoned, todo []int64
-	for w := max(s.st.Floor, floorTo(now-s.opts.Retention.Milliseconds(), dur)); w < cutoff; w += dur {
+	for w := max(s.st.Floor, retentionFloor); w < cutoff; w += dur {
 		if _, ok := s.st.Windows[key(w)]; !ok {
 			abandoned = append(abandoned, w)
 		}
@@ -892,20 +942,22 @@ func (s *Shipper) prune() {
 	}
 }
 
-// shipWindow makes sure [mint, maxt) ends up in the bucket exactly once.
+// shipWindow ships [mint, maxt) unless the bucket snapshot covers it or shows
+// a conflict with this stream's blocks.
 func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) error {
 	logger := s.logger.With("window", time.UnixMilli(mint).UTC().Format(time.RFC3339))
 	k := key(mint)
+	full, created, conflict := s.coverage(mint, maxt)
 
 	// 1. Resolve an earlier attempt that may have reached the bucket.
 	s.mu.Lock()
 	inflight := s.st.Inflight[k]
 	s.mu.Unlock()
 	if inflight != "" {
-		if a.block != nil && a.block.ULID.String() == inflight {
+		if !full && conflict == "" && a.block != nil && a.block.ULID.String() == inflight {
 			return s.upload(ctx, logger, mint, maxt, a) // same block, same ULID: idempotent
 		}
-		complete, err := s.reconcileOne(ctx, mint, inflight)
+		complete, err := s.reconcileOne(ctx, mint, inflight, !full)
 		if err != nil {
 			return &bucketError{fmt.Errorf("resolve in-flight block %s: %w", inflight, err)}
 		}
@@ -915,18 +967,22 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 	}
 
 	// 2. Already in the bucket (from before a state reset, or compactor output)?
-	if ok, created := s.coverage(mint, maxt); ok {
+	if full {
 		logger.Info("window already covered by blocks in the bucket, skipping")
-		if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusCovered, UploadedAt: created} }); err != nil {
+		if err := s.update(func(st *state) {
+			st.Windows[k] = windowState{Status: statusCovered, UploadedAt: created}
+		}); err != nil {
 			return err
 		}
 		s.windows.WithLabelValues("covered").Inc()
 		return nil
 	}
+	if conflict != "" {
+		return fmt.Errorf("block %s with the same external labels partially covers this window; refusing to upload an overlapping block; resolve the conflict and restart to rescan the bucket", conflict)
+	}
 
 	// 3. Build (unless a block from a failed attempt is kept), persist the ULID, upload.
 	if a.block == nil {
-		shards := s.shards(ctx)
 		format := s.exportFormat()
 		build := func(format vm.ExportFormat) (*blockbuilder.Stats, error) {
 			return blockbuilder.Build(ctx, logger, blockbuilder.Options{
@@ -935,7 +991,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 				ExternalLabels:  s.opts.ExternalLabels,
 				CoalesceSamples: s.opts.CoalesceSamples,
 			}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
-				return s.vm.ExportWindowSharded(ctx, mint, maxt-1, shards, format, fn)
+				return s.vm.ExportWindow(ctx, mint, maxt-1, format, fn)
 			})
 		}
 		st, err := build(format)
@@ -959,7 +1015,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		}
 		s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
 		s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
-		logger.Info("built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "export_shards", shards,
+		logger.Info("built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples,
 			"export_format", format, "fragments_coalesced", st.Coalesced, "fragments_merged", st.FragmentedSeries, "ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 		s.mu.Lock()
 		a.block = st
@@ -1004,10 +1060,6 @@ func (s *Shipper) upload(ctx context.Context, logger *slog.Logger, mint, maxt in
 	}); err != nil {
 		return err // the in-flight entry stays; the next attempt reconciles it
 	}
-	s.mu.Lock()
-	s.covered = append(s.covered, interval{mint, maxt, now})
-	s.lastSeries = int64(st.Series)
-	s.mu.Unlock()
 	s.windows.WithLabelValues("uploaded").Inc()
 	s.lastWindow.Set(float64(maxt) / 1000)
 	s.lastSuccess.SetToCurrentTime()
@@ -1055,34 +1107,21 @@ func (s *Shipper) exportFormat() vm.ExportFormat {
 	return f
 }
 
-// shards decides how many metric-name shards to export a window in.
-func (s *Shipper) shards(ctx context.Context) int {
-	if s.opts.ExportShards > 0 {
-		return s.opts.ExportShards
-	}
-	per := int64(s.opts.SeriesPerShard)
-	if per <= 0 {
-		per = 1_000_000
-	}
-	s.mu.Lock()
-	n := s.lastSeries
-	s.mu.Unlock()
-	if n == 0 {
-		// No block built yet: total known series is an upper bound (includes churn).
-		if c, err := s.vm.SeriesCount(ctx); err == nil {
-			n = c
-		}
-	}
-	return int(max(1, (n+per-1)/per))
-}
-
 // InBucket reports whether the window starting at windowStart (ms) is in the
-// bucket (uploaded by this replica, or covered by existing blocks).
+// bucket, whether this replica uploaded it or existing blocks cover it.
 func (s *Shipper) InBucket(windowStart int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ws, ok := s.st.Windows[key(windowStart)]
-	return ok && (ws.Status == statusUploaded || ws.Status == statusCovered)
+	return s.bucketVerified && ok && (ws.Status == statusUploaded || ws.Status == statusCovered)
+}
+
+// UploadedWindow reports whether this shipper uploaded a block for the window.
+// Coverage by other blocks does not establish that they use the same chunk cuts.
+func (s *Shipper) UploadedWindow(windowStart int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bucketVerified && s.st.Windows[key(windowStart)].Status == statusUploaded
 }
 
 // WindowStatus returns the recorded status of a window (for tests/debugging).

@@ -23,7 +23,7 @@ VictoriaMetrics' Go packages.
   - `/api/v1/export/native`, the exception: VictoriaMetrics' storage block format, which it doesn't
     document and may change between releases. The decoder is ported from VictoriaMetrics and checked
     in CI against several releases, and the bridge falls back to the JSON export if decoding fails.
-  - `/api/v1/series`, `/api/v1/series/count`, `/api/v1/labels`, `/api/v1/label/<name>/values`,
+  - `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`,
     `/api/v1/targets`, `/api/v1/metadata`, and `/health`
   - for a cluster, the same paths below `/select/<tenant>/prometheus`, plus `deny_partial_response`
     and `isPartial`

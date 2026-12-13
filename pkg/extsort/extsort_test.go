@@ -2,18 +2,66 @@ package extsort
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
-	"github.com/prometheus/prometheus/model/value"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/model/value"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
 )
+
+type cancelAtCheckpoint struct {
+	context.Context
+	check func()
+}
+
+func (c cancelAtCheckpoint) Err() error {
+	c.check()
+	return c.Context.Err()
+}
+
+func TestCancelIntermediateMerge(t *testing.T) {
+	old := MaxFanIn
+	MaxFanIn = 2
+	defer func() { MaxFanIn = old }()
+	dir := filepath.Join(t.TempDir(), "runs")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Cancel only after opening the intermediate output. This exercises the
+	// merge's own cancellation check, not the one at the start of Iterate.
+	output := tmpRunPath(dir, 0)
+	s := NewWithContext(cancelAtCheckpoint{ctx, func() {
+		if _, err := os.Stat(output); err == nil {
+			cancel()
+		}
+	}}, dir, 1, false)
+	for i := range 3 {
+		if err := s.Add(Record{Labels: labels.FromStrings("__name__", fmt.Sprint(i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := s.Iterate(func(Record) error {
+		t.Fatal("must not emit records once the intermediate merge was canceled")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation from the disk merge, got %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("temporary runs not removed: %v", err)
+	}
+}
 
 func TestSortMergeSpill(t *testing.T) {
 	for _, limit := range []int{1, 4 << 10, 64 << 20} { // spill every record, some runs, in memory
@@ -99,13 +147,12 @@ func TestSortMergeSpill(t *testing.T) {
 	}
 }
 
-// Duplicate timestamps across fragments: the record added last wins, with and
-// without spilling.
+// Duplicate timestamps across fragments resolve the same way with or without spilling.
 func TestDuplicateTimestampsAreDeterministic(t *testing.T) {
 	lset := labels.FromStrings("__name__", "m")
 	for _, budget := range []int{1, 1 << 20} {
 		s := New(t.TempDir(), budget, false)
-		for _, v := range []float64{1, 2, 3} {
+		for _, v := range []float64{3, 1, 2} {
 			if err := s.Add(Record{Labels: lset, Chunks: xorchunk.Encode(nil, []int64{1000}, []float64{v}, xorchunk.MaxSamplesPerChunk)}); err != nil {
 				t.Fatal(err)
 			}

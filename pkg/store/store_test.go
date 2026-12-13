@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,14 +32,15 @@ import (
 )
 
 type fakeVM struct {
-	mu       sync.Mutex
-	exports  []map[string]string // form values of export calls
-	series   []string            // export lines
-	labelVal string              // body for label values
-	names    []string            // label names (truncated to the limit like VictoriaMetrics)
-	delay    time.Duration       // per export line
-	native   http.HandlerFunc    // /api/v1/export/native (nil = 404, like a proxy that doesn't allow it)
-	nativeN  int                 // native export calls
+	mu          sync.Mutex
+	exports     []map[string]string // form values of export calls
+	series      []string            // export lines
+	labelVal    string              // body for label values
+	names       []string            // label names (truncated to the limit like VictoriaMetrics)
+	delay       time.Duration       // per export line
+	native      http.HandlerFunc    // /api/v1/export/native (nil = 404, like a proxy that doesn't allow it)
+	nativeN     int                 // native export calls
+	seriesLimit string              // last VM /series limit argument
 }
 
 func (f *fakeVM) exportCalls() int {
@@ -79,6 +81,9 @@ func (f *fakeVM) handler(t *testing.T) http.HandlerFunc {
 		case "/api/v1/label/job/values":
 			_, _ = io.WriteString(w, f.labelVal)
 		case "/api/v1/series":
+			f.mu.Lock()
+			f.seriesLimit = r.Form.Get("limit")
+			f.mu.Unlock()
 			_, _ = io.WriteString(w, `{"status":"success","data":[]}`)
 		case "/api/v1/labels":
 			names := f.names
@@ -283,6 +288,74 @@ func TestLabelNamesLimitIncludesExternalLabels(t *testing.T) {
 	}
 }
 
+func TestWithoutReplicaLabelsPreservesOrdinaryLabels(t *testing.T) {
+	now := time.Now().UnixMilli()
+	f := &fakeVM{
+		series: []string{
+			line("up", "a", `,"replica":"old"`, []int64{now}),
+			line("up", "b", `,"replica":"old"`, []int64{now}),
+		},
+		names:    []string{"__name__", "job", "replica"},
+		labelVal: `{"status":"success","data":["a","b"]}`,
+	}
+	sc, _ := setup(t, f, 0, func(o *Options) {
+		o.ReplicaLabels = []string{"replica"}
+		o.ExternalLabels = labels.FromStrings("replica", "vm-0")
+	})
+	ctx := t.Context()
+	drop := []string{"job", "replica"}
+	stream, err := sc.Series(ctx, &thanospb.SeriesRequest{
+		MinTime: now - 60_000, MaxTime: now,
+		Matchers: []*thanospb.LabelMatcher{{Name: "__name__", Value: "up"}}, WithoutReplicaLabels: drop,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	series, _ := recv(t, stream)
+	if len(series) != 2 {
+		t.Fatalf("distinct jobs were merged: %v", series)
+	}
+	for i, s := range series {
+		lbls := map[string]string{}
+		for _, l := range s.GetLabels() {
+			lbls[l.Name] = l.Value
+		}
+		if lbls["job"] != []string{"a", "b"}[i] || lbls["replica"] != "" {
+			t.Fatalf("unexpected labels: %v", lbls)
+		}
+	}
+	names, err := sc.LabelNames(ctx, &thanospb.LabelNamesRequest{Start: now - 60_000, End: now, WithoutReplicaLabels: drop})
+	if err != nil || !slices.Equal(names.GetNames(), []string{"__name__", "job"}) {
+		t.Fatalf("LabelNames = %v, %v", names, err)
+	}
+	for label, want := range map[string][]string{"job": {"a", "b"}, "replica": nil} {
+		vals, err := sc.LabelValues(ctx, &thanospb.LabelValuesRequest{Start: now - 60_000, End: now, Label: label, WithoutReplicaLabels: drop})
+		if err != nil || !slices.Equal(vals.GetValues(), want) {
+			t.Fatalf("LabelValues(%q) = %v, %v", label, vals, err)
+		}
+	}
+}
+
+func TestSkipChunksPushesLimitWithExternalReplicaLabel(t *testing.T) {
+	f := &fakeVM{}
+	sc, _ := setup(t, f, 0)
+	now := time.Now().UnixMilli()
+	stream, err := sc.Series(t.Context(), &thanospb.SeriesRequest{
+		MinTime: now - 60_000, MaxTime: now,
+		Matchers:   []*thanospb.LabelMatcher{{Name: "__name__", Value: "up"}},
+		SkipChunks: true, Limit: 5, WithoutReplicaLabels: []string{"prometheus_replica"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv(t, stream)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seriesLimit != "5" {
+		t.Fatalf("VictoriaMetrics limit = %q, want 5", f.seriesLimit)
+	}
+}
+
 func TestAdvertisedMinTime(t *testing.T) {
 	hour := time.Hour.Milliseconds()
 	now := time.Now().UnixMilli()
@@ -428,6 +501,27 @@ func TestShardedRequestsShareOneExport(t *testing.T) {
 	}
 	if got := f.exportCalls(); got != 1 {
 		t.Fatalf("4 shards of one query must share one export, got %d", got)
+	}
+}
+
+func TestNewShardDoesNotJoinRetiredExport(t *testing.T) {
+	s := &Store{groups: make(map[exportKey]*exportGroup)}
+	r := &thanospb.SeriesRequest{ShardInfo: &thanospb.ShardInfo{TotalShards: 4}}
+	old, leader := s.join(r, "up", nil, &sink{})
+	if !leader {
+		t.Fatal("first shard should start an export")
+	}
+	defer old.cancel()
+	// Pause the last sink's release between decrementing and canceling.
+	old.active.Store(0)
+	fresh, leader := s.join(r, "up", nil, &sink{})
+	defer fresh.cancel()
+	if !leader || fresh == old {
+		t.Fatal("new request joined an export about to be canceled")
+	}
+	if sibling, leader := s.join(r, "up", nil, &sink{}); leader || sibling != fresh {
+		defer sibling.cancel()
+		t.Fatal("a pending export with active sinks should still be shared")
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -38,6 +39,7 @@ import (
 // Options configures the store.
 type Options struct {
 	ExternalLabels labels.Labels
+	ReplicaLabels  []string // labels eligible for WithoutReplicaLabels; nil uses external labels
 	// Retention is how far back VictoriaMetrics has data; never serve older.
 	Retention time.Duration
 	// Window is how far back the StoreAPI serves when everything older is
@@ -54,13 +56,11 @@ type Options struct {
 	// (protects vmsingle's memory from concurrent broad queries). 0 = 4.
 	MaxConcurrentSeries int
 	// ChunkWindow (ms) is the block duration of the shipper: chunks are cut per
-	// epoch-aligned window exactly like the uploaded blocks, so data served from
-	// both the bridge and the bucket (hand-off) is byte-identical and Thanos drops
-	// the duplicates. 0 = no windows.
+	// epoch-aligned window like the uploaded blocks. 0 = no windows.
 	ChunkWindow int64
-	// InBucket reports whether the window starting at the given time (ms) is in
-	// the bucket. For such windows the export is extended to the whole window so
-	// that the chunks match the block's. May be nil.
+	// InBucket reports whether the export should be extended to the whole
+	// window starting at the given time (ms), so chunks match when the samples
+	// are unchanged. May be nil.
 	InBucket func(windowStart int64) bool
 	// CoalesceWait is how long the first shard of a vertically sharded query
 	// waits for its sibling shards before exporting (the export starts as soon
@@ -94,10 +94,10 @@ type Store struct {
 	thanospb.UnimplementedStoreServer
 	thanospb.UnimplementedInfoServer
 
-	vm     *vm.Client
-	opts   Options
-	logger *slog.Logger
-	sem    chan struct{}
+	vm          *vm.Client
+	opts        Options
+	logger      *slog.Logger
+	exportSlots chan struct{}
 
 	requests  *prometheus.CounterVec
 	series    prometheus.Histogram
@@ -126,16 +126,19 @@ func New(c *vm.Client, opts Options, logger *slog.Logger, reg prometheus.Registe
 	if opts.MaxConcurrentSeries <= 0 {
 		opts.MaxConcurrentSeries = 4
 	}
+	if opts.ReplicaLabels == nil {
+		opts.ExternalLabels.Range(func(l labels.Label) { opts.ReplicaLabels = append(opts.ReplicaLabels, l.Name) })
+	}
 	if opts.CoalesceWait <= 0 {
 		opts.CoalesceWait = 100 * time.Millisecond
 	}
 	_ = os.RemoveAll(opts.TmpDir) // leftovers of requests interrupted by a restart
 	f := promauto.With(reg)
 	return &Store{
-		vm:     c,
-		opts:   opts,
-		logger: logger,
-		sem:    make(chan struct{}, opts.MaxConcurrentSeries),
+		vm:          c,
+		opts:        opts,
+		logger:      logger,
+		exportSlots: make(chan struct{}, opts.MaxConcurrentSeries),
 		requests: f.NewCounterVec(prometheus.CounterOpts{
 			Name: "vmbridge_store_requests_total", Help: "StoreAPI requests by method and result.",
 		}, []string{"method", "result"}),
@@ -271,15 +274,15 @@ func matchesExternalLabels(ms []*thanospb.LabelMatcher, ext labels.Labels) (bool
 	return true, rest, nil
 }
 
-// withExternal adds external labels (they take precedence, like in the sidecar)
-// and removes the labels Thanos asked to drop (WithoutReplicaLabels).
-func withExternal(lset, ext labels.Labels, without []string) labels.Labels {
-	b := labels.NewBuilder(lset)
-	ext.Range(func(l labels.Label) { b.Set(l.Name, l.Value) })
-	for _, n := range without {
-		b.Del(n)
+func (s *Store) dropReplicaLabels(requested []string) []string {
+	var drop []string
+	for _, name := range requested {
+		if slices.Contains(s.opts.ReplicaLabels, name) {
+			drop = append(drop, name)
+		}
 	}
-	return b.Labels()
+	slices.Sort(drop)
+	return slices.Compact(drop)
 }
 
 func hasExactName(ms []*labels.Matcher) bool {
@@ -315,41 +318,41 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	if availableMin, _ := s.timestamps(); max(r.GetMinTime(), availableMin) > r.GetMaxTime() {
 		return nil
 	}
-	selector := vm.Selector(matchers)
-
-	dir := filepath.Join(s.opts.TmpDir, fmt.Sprintf("series-%d-%d", time.Now().UnixNano(), reqSeq.Add(1)))
-	sorter := extsort.New(dir, s.opts.SortBufferBytes, false)
-	sorter.ChunkWindow = s.opts.ChunkWindow
-	defer sorter.Close()
-
-	// Vertical sharding: hash the labels as sent (external labels added,
-	// replica labels removed), like Thanos' proxy would.
 	si := r.GetShardInfo()
+	if n, i := si.GetTotalShards(), si.GetShardIndex(); n > 0 && (i < 0 || i >= n) {
+		return status.Errorf(codes.InvalidArgument, "shard index %d outside [0,%d)", i, n)
+	}
+	dir := filepath.Join(s.opts.TmpDir, fmt.Sprintf("series-%d-%d", time.Now().UnixNano(), reqSeq.Add(1)))
+	sorter := extsort.NewWithContext(ctx, dir, s.opts.SortBufferBytes, false)
+	sorter.ChunkWindow = s.opts.ChunkWindow
+	defer func() {
+		if err := sorter.Close(); err != nil {
+			s.logger.Warn("failed to clean up query spill files", "dir", dir, "err", err)
+		}
+	}()
+
+	// Hash the labels as sent, after applying external and replica labels.
 	k := &sink{sorter: sorter, maxSamples: s.opts.MaxSamplesPerRequest}
-	if si != nil {
+	if si.GetTotalShards() > 1 {
 		k.shard = shard.New(si.GetBy(), si.GetLabels(), si.GetTotalShards(), si.GetShardIndex())
 	}
-	g, leader := s.join(r, selector, k, si != nil && si.GetTotalShards() > 1)
+	selector := vm.Selector(matchers)
+	without := s.dropReplicaLabels(r.GetWithoutReplicaLabels())
+	g, leader := s.join(r, selector, without, k)
 	if leader {
-		go s.runGroup(g, r, selector, matchers)
+		go s.runGroup(g, r, selector, without, matchers)
 	}
 	select {
 	case <-g.done:
 	case <-ctx.Done():
-		k.leave() // the exporter stops writing to our sorter before Close
+		k.leave() // wait for any active write before removing the sorter's files
 		return status.FromContextError(ctx.Err()).Err()
 	}
-	k.mu.Lock()
-	kerr, samples := k.err, k.samples
-	k.mu.Unlock()
-	if kerr != nil {
-		return kerr
-	}
-	if g.err != nil {
-		return g.err
+	if err := cmp.Or(k.err, g.err); err != nil {
+		return err
 	}
 	if !r.GetSkipChunks() {
-		s.samples.Observe(float64(samples))
+		s.samples.Observe(float64(k.samples))
 	}
 
 	// ProxyStore merges per-store streams and requires them to be sorted.
@@ -374,6 +377,9 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	sent := 0
 	errLimit := fmt.Errorf("limit reached")
 	err = sorter.Iterate(func(rec extsort.Record) error {
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
 		chks := rec.Chunks
 		if !r.GetSkipChunks() {
 			// Like Store Gateway: only chunks overlapping the requested range, and no
@@ -399,7 +405,13 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 		return nil
 	})
 	if err != nil && err != errLimit {
-		return status.Error(codes.Internal, err.Error())
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		if _, ok := status.FromError(err); ok {
+			return err
+		}
+		return sortError(err)
 	}
 	if err := flush(); err != nil {
 		return err
@@ -424,8 +436,7 @@ func overlapping(chks []xorchunk.Chunk, mint, maxt int64) []xorchunk.Chunk {
 	return chks[i:j]
 }
 
-// exportKey identifies Series() calls that can share one export: the shards of
-// one vertically sharded query.
+// exportKey identifies shards that can share one export.
 type exportKey struct {
 	selector    string
 	minT, maxT  int64 // as requested, before clamping to what is available
@@ -436,20 +447,28 @@ type exportKey struct {
 	totalShards int64
 }
 
-// sink receives the series of one Series() call.
+func sortError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return status.FromContextError(err).Err()
+	default:
+		return status.Error(codes.Internal, err.Error())
+	}
+}
+
+// sink is a request's buffer shared with an export goroutine.
 type sink struct {
-	shard      *shard.Matcher // nil = all series
+	shard      *shard.Matcher
 	sorter     *extsort.Sorter
 	maxSamples int64
 	group      *exportGroup
 
 	mu      sync.Mutex
-	gone    bool  // the request went away
-	err     error // request-specific failure, e.g. the sample limit
+	gone    bool
+	err     error
 	samples int64
 }
 
-// add is called by the exporting goroutine only.
 func (k *sink) add(rec extsort.Record, samples int) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -458,21 +477,16 @@ func (k *sink) add(rec extsort.Record, samples int) {
 	}
 	k.samples += int64(samples)
 	if k.maxSamples > 0 && k.samples > k.maxSamples {
-		k.failLocked(status.Errorf(codes.ResourceExhausted, "query would return more than %d samples", k.maxSamples))
-		return
+		k.err = status.Errorf(codes.ResourceExhausted, "query would return more than %d samples", k.maxSamples)
+	} else if err := k.sorter.Add(rec); err != nil {
+		k.err = sortError(err)
 	}
-	if err := k.sorter.Add(rec); err != nil {
-		k.failLocked(status.Error(codes.Internal, err.Error()))
+	if k.err != nil {
+		k.group.release()
 	}
 }
 
-func (k *sink) failLocked(err error) {
-	k.err = err
-	k.group.release()
-}
-
-// leave is called by the request goroutine when it gives up. Afterwards the
-// exporter no longer touches the sink's sorter.
+// leave waits for any ongoing write to the sorter before the caller closes it.
 func (k *sink) leave() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -484,16 +498,14 @@ func (k *sink) leave() {
 
 // exportGroup is one VictoriaMetrics export feeding one or more sinks.
 type exportGroup struct {
-	key      exportKey
-	expected int // sinks to wait for before starting
-	sinks    []*sink
-	full     chan struct{}
-	started  bool
-	done     chan struct{} // closed after err is set
-	err      error
-	ctx      context.Context // cancelled when no sink is interested anymore
-	cancel   context.CancelFunc
-	active   atomic.Int32
+	key    exportKey
+	sinks  []*sink // immutable once export starts
+	full   chan struct{}
+	done   chan struct{} // closed after err is set
+	err    error
+	ctx    context.Context // cancelled when no sink is interested anymore
+	cancel context.CancelFunc
+	active atomic.Int32
 }
 
 func (g *exportGroup) release() {
@@ -502,43 +514,46 @@ func (g *exportGroup) release() {
 	}
 }
 
-// join adds k to a pending group for the same query, or creates a new group
-// (leader == true: the caller must start runGroup).
-func (s *Store) join(r *thanospb.SeriesRequest, selector string, k *sink, shareable bool) (g *exportGroup, leader bool) {
-	key := exportKey{selector: selector, minT: r.GetMinTime(), maxT: r.GetMaxTime(), skipChunks: r.GetSkipChunks(),
-		without: strings.Join(r.GetWithoutReplicaLabels(), "\xff")}
-	expected := 1
-	if si := r.GetShardInfo(); shareable && si != nil {
-		key.by, key.shardLabels, key.totalShards = si.GetBy(), strings.Join(si.GetLabels(), "\xff"), si.GetTotalShards()
-		expected = int(si.GetTotalShards())
-	}
-	s.gmu.Lock()
-	defer s.gmu.Unlock()
-	if shareable {
-		if g := s.groups[key]; g != nil && !g.started && g.ctx.Err() == nil {
-			g.sinks = append(g.sinks, k)
-			k.group = g
-			g.active.Add(1)
-			if len(g.sinks) == g.expected {
-				close(g.full)
-			}
-			return g, false
+func (g *exportGroup) tryAcquire() bool {
+	// Zero is terminal: the last sink may have released its slot but not
+	// called cancel yet. Checking ctx.Err alone would admit a doomed request.
+	for n := g.active.Load(); n > 0; n = g.active.Load() {
+		if g.active.CompareAndSwap(n, n+1) {
+			return true
 		}
 	}
+	return false
+}
+
+// join adds k to the pending group or creates one the caller needs to start.
+func (s *Store) join(r *thanospb.SeriesRequest, selector string, without []string, k *sink) (*exportGroup, bool) {
+	si := r.GetShardInfo()
+	key := exportKey{selector: selector, minT: r.GetMinTime(), maxT: r.GetMaxTime(), skipChunks: r.GetSkipChunks(),
+		without: strings.Join(without, "\xff"), by: si.GetBy(), shardLabels: strings.Join(si.GetLabels(), "\xff"), totalShards: si.GetTotalShards()}
+	s.gmu.Lock()
+	defer s.gmu.Unlock()
+	if g := s.groups[key]; g != nil && g.tryAcquire() {
+		g.sinks = append(g.sinks, k)
+		k.group = g
+		if int64(len(g.sinks)) == key.totalShards {
+			close(g.full)
+		}
+		return g, false
+	}
 	ctx, cancel := context.WithCancel(context.Background())
-	g = &exportGroup{key: key, expected: expected, sinks: []*sink{k}, full: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel}
+	g := &exportGroup{key: key, sinks: []*sink{k}, full: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel}
 	g.active.Store(1)
 	k.group = g
-	if expected <= 1 {
-		close(g.full)
-	} else {
+	if key.totalShards > 1 {
 		s.groups[key] = g
+	} else {
+		close(g.full)
 	}
 	return g, true
 }
 
-// runGroup waits for the sibling shards, then runs one export for all sinks.
-func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector string, matchers []*labels.Matcher) {
+func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector string, without []string, matchers []*labels.Matcher) {
+	defer close(g.done)
 	defer g.cancel()
 	timer := time.NewTimer(s.opts.CoalesceWait)
 	select {
@@ -548,32 +563,27 @@ func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector str
 	}
 	timer.Stop()
 	s.gmu.Lock()
-	g.started = true
 	if s.groups[g.key] == g {
 		delete(s.groups, g.key)
 	}
-	sinks := slices.Clone(g.sinks)
 	s.gmu.Unlock()
-	defer close(g.done)
-
-	gone := status.Error(codes.Canceled, "all requests of this export went away")
-	if g.ctx.Err() != nil {
-		g.err = gone
+	ctx := g.ctx
+	if err := ctx.Err(); err != nil {
+		g.err = status.FromContextError(err).Err()
 		return
 	}
-	// Bound concurrent exports: each one costs VictoriaMetrics memory.
 	s.waiting.Inc()
 	select {
-	case s.sem <- struct{}{}:
+	case s.exportSlots <- struct{}{}:
 		s.waiting.Dec()
-	case <-g.ctx.Done():
+	case <-ctx.Done():
 		s.waiting.Dec()
-		g.err = gone
+		g.err = status.FromContextError(ctx.Err()).Err()
 		return
 	}
-	defer func() { <-s.sem }()
+	defer func() { <-s.exportSlots }()
 	s.exports.Inc()
-	s.coalesced.Add(float64(len(sinks) - 1))
+	s.coalesced.Add(float64(len(g.sinks) - 1))
 
 	availableMin, _ := s.timestamps()
 	mint, maxt := max(r.GetMinTime(), availableMin), r.GetMaxTime()
@@ -583,17 +593,12 @@ func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector str
 	if !r.GetSkipChunks() {
 		mint, maxt = s.alignToBucketWindows(mint, maxt)
 	}
-	if err := s.fill(g.ctx, r, selector, matchers, mint, maxt, sinks); err != nil {
-		if g.ctx.Err() != nil {
-			err = gone
-		}
-		g.err = err
-	}
+	g.err = s.fill(ctx, r, selector, without, matchers, mint, maxt, g.sinks)
 }
 
 // alignToBucketWindows extends [mint, maxt] to whole windows where the window at
-// either end is already in the bucket, so the chunks the bridge cuts for it are
-// identical to the block's (a partial window would yield different chunks).
+// either end was uploaded, to reproduce the block's chunk cuts if the samples
+// have not changed.
 func (s *Store) alignToBucketWindows(mint, maxt int64) (int64, int64) {
 	w := s.opts.ChunkWindow
 	if w <= 0 || s.opts.InBucket == nil {
@@ -618,45 +623,51 @@ func floorTo(t, step int64) int64 {
 	return q * step
 }
 
-// fill runs one VictoriaMetrics export and routes each series to the sinks
-// whose shard it belongs to.
-func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector string, matchers []*labels.Matcher, mint, maxt int64, sinks []*sink) error {
-	without := r.GetWithoutReplicaLabels()
-	route := func(out labels.Labels, rec extsort.Record, samples int) {
+// fill runs one VictoriaMetrics export and routes each series to its sinks.
+func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector string, without []string, matchers []*labels.Matcher, mint, maxt int64, sinks []*sink) error {
+	builder := labels.NewBuilder(labels.EmptyLabels())
+	project := func(l labels.Labels) labels.Labels {
+		builder.Reset(l)
+		s.opts.ExternalLabels.Range(func(l labels.Label) { builder.Set(l.Name, l.Value) })
+		for _, n := range without {
+			builder.Del(n)
+		}
+		return builder.Labels()
+	}
+	route := func(rec extsort.Record, samples int) error {
 		for _, k := range sinks {
-			if k.shard.Matches(out) {
+			if k.shard.Matches(rec.Labels) {
 				k.add(rec, samples)
 			}
 		}
+		return ctx.Err()
 	}
 	if r.GetSkipChunks() {
 		vmLimit := int(r.GetLimit())
 		if len(sinks) > 1 || sinks[0].shard != nil {
 			vmLimit = 0 // VM's limit would apply before the shard filter
 		}
-		lsets, err := s.vm.SeriesLabels(ctx, []string{selector}, mint, maxt, vmLimit)
-		if err != nil {
-			return status.Error(codes.Unavailable, err.Error())
+		for _, name := range without {
+			if !s.opts.ExternalLabels.Has(name) {
+				vmLimit = 0 // dropping stored labels can collapse series before the response limit
+				break
+			}
 		}
-		for _, l := range lsets {
-			out := withExternal(l, s.opts.ExternalLabels, without)
-			route(out, extsort.Record{Labels: out}, 0)
-		}
-		return nil
+		return unavailable(s.vm.StreamSeriesLabels(ctx, []string{selector}, mint, maxt, vmLimit, func(l labels.Labels) error {
+			return route(extsort.Record{Labels: project(l)}, 0)
+		}))
 	}
-	encode := func(lbls labels.Labels, ts []int64, vs []float64) error {
-		out := withExternal(lbls, s.opts.ExternalLabels, without)
-		route(out, extsort.Record{
-			Labels: out,
-			Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow),
-		}, len(ts))
-		return nil
+	emit := func(l labels.Labels, ts []int64, vs []float64) error {
+		chks := xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow)
+		// Several sorters can receive the same record; they must not append
+		// fragments into shared capacity.
+		return route(extsort.Record{Labels: project(l), Chunks: chks[:len(chks):len(chks)]}, len(ts))
 	}
 	if s.exportFormat() == vm.FormatNative {
-		routed := false
+		emitted := false
 		err := s.fillNative(ctx, selector, mint, maxt, func(lbls labels.Labels, ts []int64, vs []float64) error {
-			routed = true
-			return encode(lbls, ts, vs)
+			emitted = true
+			return emit(lbls, ts, vs)
 		})
 		if !errors.Is(err, vm.ErrNativeFormat) {
 			return unavailable(err)
@@ -665,7 +676,7 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 			s.nativeFallbacks.Inc()
 			s.logger.Warn("native export unusable, using the JSON export for Series() from now on", "err", err)
 		}
-		if routed { // the sinks already have part of the result: this request can't switch
+		if emitted { // some results may already be buffered: this request can't switch
 			return unavailable(err)
 		}
 	}
@@ -674,13 +685,12 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 		export = s.vm.ExportFragments // flat VM memory; fragments are merged by the sorter
 	}
 	return unavailable(export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
-		return encode(vs.Labels, vs.Timestamps, vs.Values)
+		return emit(vs.Labels, vs.Timestamps, vs.Values)
 	}))
 }
 
-// fillNative reads [mint, maxt] (inclusive) with the native export. It sends
-// whole storage blocks, so samples outside the range are dropped here, and the
-// fragments of a series (one per block) are joined before encoding.
+// fillNative trims the native export's whole storage blocks to [mint, maxt]
+// (inclusive) and joins fragments of a series before encoding.
 func (s *Store) fillNative(ctx context.Context, selector string, mint, maxt int64, emit func(labels.Labels, []int64, []float64) error) error {
 	add := emit
 	var co *extsort.Coalescer
@@ -723,6 +733,9 @@ func unavailable(err error) error {
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return status.FromContextError(err).Err()
+	}
 	return status.Error(codes.Unavailable, err.Error())
 }
 
@@ -746,16 +759,20 @@ func (s *Store) LabelNames(ctx context.Context, r *thanospb.LabelNamesRequest) (
 	if len(matchers) > 0 {
 		selectors = []string{vm.Selector(matchers)}
 	}
-	names, err := s.vm.LabelNames(ctx, selectors, mint, r.GetEnd(), int(r.GetLimit()))
+	drop := s.dropReplicaLabels(r.GetWithoutReplicaLabels())
+	vmLimit := int(r.GetLimit())
+	if vmLimit > 0 {
+		vmLimit += min(len(drop), math.MaxInt-vmLimit) // these names may be filtered out below
+	}
+	names, err := s.vm.LabelNames(ctx, selectors, mint, r.GetEnd(), vmLimit)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	if len(names) > 0 {
 		s.opts.ExternalLabels.Range(func(l labels.Label) {
-			if !slices.Contains(r.GetWithoutReplicaLabels(), l.Name) {
-				names = append(names, l.Name)
-			}
+			names = append(names, l.Name)
 		})
+		names = slices.DeleteFunc(names, func(n string) bool { return slices.Contains(drop, n) })
 		sort.Strings(names)
 		names = slices.Compact(names)
 		if l := int(r.GetLimit()); l > 0 && len(names) > l {
@@ -772,7 +789,7 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 	if r.GetLabel() == "" {
 		return nil, status.Error(codes.InvalidArgument, "label name parameter cannot be empty")
 	}
-	if slices.Contains(r.GetWithoutReplicaLabels(), r.GetLabel()) {
+	if slices.Contains(s.opts.ReplicaLabels, r.GetLabel()) && slices.Contains(r.GetWithoutReplicaLabels(), r.GetLabel()) {
 		return &thanospb.LabelValuesResponse{}, nil
 	}
 	match, matchers, err := matchesExternalLabels(r.GetMatchers(), s.opts.ExternalLabels)
@@ -799,7 +816,7 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 		}
 		ls, err := s.vm.SeriesLabels(ctx, selectors, mint, r.GetEnd(), 1)
 		if err != nil {
-			return nil, status.Error(codes.Unavailable, err.Error())
+			return nil, unavailable(err)
 		}
 		if len(ls) > 0 {
 			return &thanospb.LabelValuesResponse{Values: []string{v}}, nil

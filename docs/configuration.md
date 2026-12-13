@@ -21,15 +21,14 @@ For the other commands, see [Commands](commands.md).
 | `--vm.url` | `http://localhost:8428` | VictoriaMetrics single-node, or `vmselect` including the tenant, such as `http://vmselect:8481/select/0/prometheus` |
 | `--vm.timeout` | `30m` | HTTP timeout for VictoriaMetrics requests. Window exports can take minutes on large instances |
 
-The bridge only reads from VictoriaMetrics. It uses the export, series, series count, label, targets,
+The bridge only reads from VictoriaMetrics. It uses the export, series, label, targets,
 metadata, and health endpoints (see [Compatibility](compatibility.md#what-the-bridge-relies-on)).
 If a proxy sits in front of VictoriaMetrics, it must allow those paths.
 
-VictoriaMetrics' export limits must allow the bridge's requests. Raise `-search.maxExportSeries` and
-`-search.maxExportDuration` if a window export fails on them. On large instances, the bridge splits
-window exports by metric name (see
-[`--shipper.series-per-shard`](#building-and-shipping-blocks)), so one request covers about a million
-series by default.
+The shipper streams all series for a window in one request. VictoriaMetrics' export limits must
+allow that request. If an export hits `-search.maxExportSeries` or `-search.maxExportDuration`,
+the window build fails rather than uploading an incomplete block. See
+[Troubleshooting](monitoring.md#troubleshooting).
 
 ## External labels and replicas
 
@@ -47,9 +46,11 @@ Every replica needs the same external labels except the replica label, which mus
 replica. On Kubernetes, use the pod name: `--label=prometheus_replica=$(POD_NAME)`.
 
 `--replica-label` names the external labels that Compactor removes when it deduplicates replicas.
-The shipper uses it to recognize deduplicated blocks in the bucket as covering its own windows, so
-it doesn't upload them again. Keep it the same as Compactor's `--deduplication.replica-label` (and,
-usually, Thanos Query's `--query.replica-label`).
+The shipper uses it to recognize deduplicated blocks, and the StoreAPI only removes labels from
+this list when Thanos requests `WithoutReplicaLabels`. Keep it the same as Compactor's
+`--deduplication.replica-label` and Thanos Query's `--query.replica-label`.
+Before upgrading, check any non-default replica labels explicitly. A label configured only in
+Query is no longer stripped by the bridge and can prevent deduplication between live and shipped data.
 
 ## Retention and timing
 
@@ -124,6 +125,8 @@ dashboard loads.
 of exhausting memory. Thanos Query then returns an error for the query, or a warning if partial
 responses are allowed.
 
+Label-only `Series()` calls (`SkipChunks`) stream label sets into the same spillable sort buffer.
+
 **`--store.export-format`**: the native export takes less CPU on both sides. With `json`, the bridge
 uses plain exports for selectors with an exact metric name, which return fewer fragments, and
 `reduce_mem_usage` exports for broad selectors. `--store.export-reduce-mem` uses `reduce_mem_usage`
@@ -138,13 +141,29 @@ for every call: VictoriaMetrics' memory stays flat, but live series take about s
 | `--shipper.dir` | `/data/vmbridge` | Working directory for block builds, shipper state, and (by default) query spill files. Use persistent storage |
 | `--shipper.interval` | `1m` | How often to look for closed windows |
 | `--shipper.max-backoff` | `30m` | Maximum retry backoff after failed windows or object storage errors |
-| `--shipper.scan-bucket` | `true` | Scan the bucket on start so overlapping blocks are never uploaded |
+| `--shipper.scan-bucket` | `true` | Scan the bucket on startup for existing coverage and overlapping blocks |
 | `--shipper.shutdown-upload-timeout` | `5m` | On shutdown, let an upload in progress finish for up to this long. `0` aborts it, and a second signal stops right away |
 | `--shipper.export-format` | `native` | `native` (falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
-| `--shipper.export-shards` | `0` | Split window exports into N requests by metric name (`0` = automatic) |
-| `--shipper.series-per-shard` | `1000000` | Target series per export request in automatic mode |
 | `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding. `0` = 2Mi samples (about 64 MiB); negative = off |
 | `--shipper.run-buffer-mb` | `64` | Build memory, in MiB, before a sorted run is spilled to disk |
+
+**Rotating credentials?** Keep your existing `--shipper.dir` when the bucket and prefix stay the same.
+
+**Using legacy state?** The bridge refuses to start with state from before bucket binding, or
+state with no bucket marker, and leaves the file untouched. Keep the old directory and use a new
+`--shipper.dir` with `--shipper.scan-bucket` enabled. Use `--shipper.initial-backfill` if you need
+to pick up windows that hadn't shipped yet.
+
+**Changing the bucket, its prefix, external labels, or block duration?** Stop the old shipper and
+start with a new `--shipper.dir`. Keep `--shipper.scan-bucket` enabled if the destination already
+has blocks. When changing block duration, don't backfill time ranges that already have blocks for
+the same labels.
+
+**Using restricted bucket permissions or automatic expiration?** Let the bridge read and write
+`vmbridge-state/` under the configured bucket prefix, and exclude those files from expiration.
+The bridge creates the file itself. If it can't find the file on restart, it pauses shipping;
+check that you're pointing at the original bucket and prefix. If the file was deleted, restore it
+from backup or start with a new `--shipper.dir` and bucket scanning enabled.
 
 **Object storage.** The configuration uses the same format as the Thanos sidecar and Store Gateway
 ([thanos-io/objstore](https://thanos.io/tip/thanos/storage.md)), and must point at the same bucket
@@ -173,12 +192,6 @@ uploads and avoid duplicate blocks after a restart.
 **Shutdown.** `--shipper.shutdown-upload-timeout` only helps if the process gets that much time.
 On Kubernetes, set `terminationGracePeriodSeconds` above it. The Kubernetes example uses 330 seconds
 for the 5-minute default.
-
-**Export splitting.** In automatic mode, each window is exported in requests of about
-`--shipper.series-per-shard` series. With the native export, VictoriaMetrics' memory stays flat
-regardless of the request size, so the default works well. Smaller requests help with the JSON
-export, where VictoriaMetrics' memory grows with the request, or with tight `vmselect` limits. With replication in a VictoriaMetrics cluster, the series
-count includes every replica, so the automatic split can use more requests than needed.
 
 **`--shipper.coalesce-samples`.** VictoriaMetrics' export workers interleave a series' fragments in
 1 MiB batches each, so instances with many CPUs spread fragments further apart. A larger budget lets

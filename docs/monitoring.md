@@ -116,7 +116,9 @@ lines (`component=shipper`) and at `vmbridge_shipper_windows_total{result="faile
   the bucket configuration and credentials.
 - **Export errors** usually mean VictoriaMetrics' export limits are too low
   (`-search.maxExportSeries`, `-search.maxExportDuration`), or the export takes longer than
-  `--vm.timeout`. Lower `--shipper.series-per-shard`, or raise the limits.
+  `--vm.timeout`. Check which limit was reached before raising it. Shorter windows can help with
+  long exports but may not reduce the number of matching series. Changing block duration requires
+  a separate `--shipper.dir`; see [Configuration](configuration.md#building-and-shipping-blocks).
 - **The bridge restarts during builds** (out of memory, or a short termination grace period). See
   [Performance and sizing](performance.md#memory) and
   [`--shipper.shutdown-upload-timeout`](configuration.md#building-and-shipping-blocks).

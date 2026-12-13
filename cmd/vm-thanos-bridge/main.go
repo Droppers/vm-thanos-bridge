@@ -177,9 +177,7 @@ func cmdRun(args []string) error {
 		maxCatchUp     = fs.Duration("shipper.max-catch-up", 44*time.Hour, "never build windows older than this (keep below VM retention)")
 		shipInterval   = fs.Duration("shipper.interval", time.Minute, "how often to look for closed windows")
 		runBufferMB    = fs.Int("shipper.run-buffer-mb", 64, "in-memory buffer before spilling a sorted run (MiB)")
-		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on start to never upload overlapping blocks")
-		exportShards   = fs.Int("shipper.export-shards", 0, "split window exports by metric name into N requests (0 = auto)")
-		seriesPerShard = fs.Int("shipper.series-per-shard", 1_000_000, "target series per export shard in auto mode")
+		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on startup for existing coverage and overlapping blocks")
 		coalesce       = fs.Int("shipper.coalesce-samples", 0, "samples kept to join a series' fragments before encoding (0 = default 2Mi, about 64MiB; negative = off); more helps when VictoriaMetrics has many CPUs")
 		shutdownUpload = fs.Duration("shipper.shutdown-upload-timeout", 5*time.Minute, "on shutdown, let an upload in progress finish for up to this long (0 = abort it; a second signal aborts right away); set the pod's terminationGracePeriodSeconds above it")
 		exportFormat   = fs.String("shipper.export-format", "native", "export used to build blocks: native (/api/v1/export/native, VictoriaMetrics' storage blocks: about a third of the CPU of json on both sides; falls back to json if it can't be decoded) or json (/api/v1/export)")
@@ -220,7 +218,7 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	storeOpts := store.Options{ExportFormat: storeExportFormat, ExternalLabels: ext, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
+	storeOpts := store.Options{ExportFormat: storeExportFormat, ExternalLabels: ext, ReplicaLabels: replicaLabels, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
 		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent,
 		CoalesceWait: *coalesceWait}
 
@@ -234,6 +232,7 @@ func cmdRun(args []string) error {
 		logger.Warn("no objstore config, shipping disabled (StoreAPI serves full retention)")
 		storeOpts.Window = 0
 	} else {
+		defer bkt.Close()
 		// A window must be built while VictoriaMetrics still has all of it.
 		if need := *maxCatchUp + *blockDuration + *uploadDelay + extraDelay; *maxCatchUp > 0 && need >= *retention {
 			return fmt.Errorf("--shipper.max-catch-up (%s) + block duration + upload delay (incl. stagger) = %s must stay below --store.retention (%s)",
@@ -258,8 +257,6 @@ func cmdRun(args []string) error {
 			RunBufferBytes:   *runBufferMB << 20,
 			ExternalLabels:   ext,
 			ScanBucket:       *scanBucket,
-			ExportShards:     *exportShards,
-			SeriesPerShard:   *seriesPerShard,
 			ExportFormat:     format,
 			CoalesceSamples:  *coalesce,
 
@@ -270,7 +267,7 @@ func cmdRun(args []string) error {
 		}
 		storeOpts.OldestUnshipped = sh.OldestUnshipped
 		storeOpts.ChunkWindow = blockDuration.Milliseconds()
-		storeOpts.InBucket = sh.InBucket
+		storeOpts.InBucket = sh.UploadedWindow
 	}
 	st := store.New(vmc, storeOpts, logger.With("component", "store"), reg)
 
@@ -366,11 +363,12 @@ func cmdRun(args []string) error {
 		close(shipperDone)
 	}
 
+	var componentErr error
 	select {
 	case <-ctx.Done():
-	case err := <-errc:
-		if err != nil {
-			logger.Error("component failed", "err", err)
+	case componentErr = <-errc:
+		if componentErr != nil {
+			logger.Error("component failed", "err", componentErr)
 		}
 	}
 	// Also restores the default signal handling: a second signal stops the
@@ -384,14 +382,27 @@ func cmdRun(args []string) error {
 		logger.Info("waiting for the shipper to stop (a second signal stops right away)")
 		<-shipperDone
 	}
-	srv.GracefulStop()
+	hs.Shutdown()
+	stopGRPC(srv, 5*time.Second)
 	sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	_ = hsrv.Shutdown(sctx)
-	if bkt != nil {
-		_ = bkt.Close()
+	return componentErr
+}
+
+func stopGRPC(srv *grpc.Server, grace time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		srv.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		srv.Stop()
 	}
-	return nil
 }
 
 // infoServer advertises the StoreAPI and the enabled Rules/Targets/Metadata APIs.
@@ -465,7 +476,6 @@ func cmdBuildBlock(args []string) error {
 	keep := fs.Bool("keep", true, "keep the local block after upload")
 	heapProfile := fs.String("heap-profile", "", "write a heap profile at peak heap usage to this file")
 	cpuProfile := fs.String("cpu-profile", "", "write a CPU profile of the build (export, encoding, writing, upload) to this file")
-	shards := fs.Int("shards", 1, "split the export by metric name into N requests")
 	format := fs.String("format", "native", "export format: native or json")
 	coalesce := fs.Int("coalesce-samples", 0, "sample budget for joining a series' fragments before encoding (0 = default, negative = off)")
 	fs.Var(&extLabels, "label", "external label name=value (repeatable)")
@@ -535,7 +545,7 @@ func cmdBuildBlock(args []string) error {
 	start := time.Now()
 	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext, CoalesceSamples: *coalesce}, mint, maxt,
 		func(ctx context.Context, fn func(*vm.Series) error) error {
-			return vmc.ExportWindowSharded(ctx, mint, maxt-1, *shards, exportFormat, fn)
+			return vmc.ExportWindow(ctx, mint, maxt-1, exportFormat, fn)
 		})
 	close(stop)
 	if err != nil {
@@ -546,6 +556,10 @@ func cmdBuildBlock(args []string) error {
 		if err != nil {
 			return err
 		}
+		if bkt == nil {
+			return errors.New("empty object store configuration")
+		}
+		defer bkt.Close()
 		if _, err := blockbuilder.Upload(ctx, logger, bkt, st.Dir); err != nil {
 			return err
 		}

@@ -74,7 +74,6 @@ before enabling shipping, and to profile builds.
 | `--objstore.config-file` | | If set, upload the block |
 | `--keep` | `true` | Keep the local block after uploading it |
 | `--format` | `native` | Export format: `native` or `json` |
-| `--shards` | `1` | Split the export by metric name into N requests |
 | `--coalesce-samples` | `0` | Sample budget for joining a series' fragments (`0` = default; negative = off) |
 | `--run-buffer-mb` | `64` | Build memory, in MiB, before a sorted run is spilled |
 | `--cpu-profile` | | Write a CPU profile of the build to this file |
@@ -95,8 +94,8 @@ exporting and writing, and the peak heap and RSS of the build.
 
 `build-block` doesn't check the bucket for existing blocks, and a running bridge only scans the bucket
 when it starts. Only use it for windows the bridge doesn't ship itself, so the bucket doesn't end up
-with two overlapping blocks of the same replica. Unlike the bridge, it doesn't split exports
-automatically: set `--shards` for large instances.
+with two overlapping blocks of the same replica. Like the shipper, it streams a whole window in
+one export request.
 
 ## verify
 

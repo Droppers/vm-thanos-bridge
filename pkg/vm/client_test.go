@@ -2,7 +2,6 @@ package vm
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,9 +9,9 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,51 +95,75 @@ func TestExportDecoding(t *testing.T) {
 	}
 }
 
-func TestExportWindowShardedCoversEveryNameOnce(t *testing.T) {
-	names := []string{"a", "b.c", "up", "node_cpu_seconds_total", "x+y", "kube_pod_info", "z"}
-	seen := map[string]int{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
-		switch r.URL.Path {
-		case "/api/v1/label/__name__/values":
-			b, _ := json.Marshal(map[string]any{"status": "success", "data": names})
-			_, _ = w.Write(b)
-		case "/api/v1/export":
-			if r.Form.Get("reduce_mem_usage") != "1" {
-				t.Errorf("expected reduce_mem_usage=1")
+func TestExportWindowUsesOneRequest(t *testing.T) {
+	for _, format := range []ExportFormat{FormatNative, FormatJSON} {
+		t.Run(string(format), func(t *testing.T) {
+			wantPath := "/api/v1/export"
+			if format == FormatNative {
+				wantPath += "/native"
 			}
-			sel := r.Form.Get("match[]")
-			// Evaluate the shard selector like VM would: anchored regex on __name__.
-			m := regexp.MustCompile(`^\{__name__=~"(.*)"\}$`).FindStringSubmatch(sel)
-			if m == nil {
-				t.Fatalf("unexpected selector %s", sel)
-			}
-			re := regexp.MustCompile("^(?:" + strings.ReplaceAll(m[1], `\\`, `\`) + ")$")
-			for _, n := range names {
-				if re.MatchString(n) {
-					_, _ = io.WriteString(w, `{"metric":{"__name__":"`+n+`"},"values":[1],"timestamps":[1000]}`+"\n")
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
 				}
+				if r.URL.Path != wantPath || !slices.Equal(r.Form["match[]"], []string{AllSeriesSelector}) ||
+					r.Form.Get("start") != FormatTime(1234) || r.Form.Get("end") != FormatTime(5678) {
+					t.Errorf("unexpected export request: %s %v", r.URL.Path, r.Form)
+				}
+				if format == FormatNative {
+					w.Header().Set("Content-Type", nativeContentType)
+					_, _ = w.Write(testStream(1234, 5678)) // empty native stream with its header
+				} else if r.Form.Get("reduce_mem_usage") != "1" {
+					t.Error("JSON window export should request reduce_mem_usage=1")
+				}
+			}))
+			defer srv.Close()
+			c, err := New(srv.URL, 0)
+			if err != nil {
+				t.Fatal(err)
 			}
-		default:
-			http.NotFound(w, r)
+			if err := c.ExportWindow(t.Context(), 1234, 5678, format, func(*Series) error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if n := requests.Load(); n != 1 {
+				t.Fatalf("got %d requests, want a single window export", n)
+			}
+		})
+	}
+}
+
+func TestStreamSeriesLabelsDoesNotWaitForEndOfResponse(t *testing.T) {
+	first := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"status":"success","data":[{"job":"first","ignore_empty":""},`)
+		w.(http.Flusher).Flush()
+		select {
+		case <-first:
+		case <-r.Context().Done():
+			return
 		}
+		_, _ = io.WriteString(w, `{"job":"second"}],"isPartial":true}`)
 	}))
 	defer srv.Close()
-	c, _ := New(srv.URL, 0)
-	for _, shards := range []int{2, 3, 16} {
-		clear(seen)
-		err := c.ExportWindowSharded(context.Background(), 0, 2000, shards, FormatJSON, func(s *Series) error {
-			seen[s.Labels.Get("__name__")]++
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
+	c, err := New(srv.URL, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []labels.Labels
+	err = c.StreamSeriesLabels(t.Context(), []string{AllSeriesSelector}, 0, 1000, 0, func(l labels.Labels) error {
+		got = append(got, l)
+		if len(got) == 1 {
+			close(first)
 		}
-		for _, n := range names {
-			if seen[n] != 1 {
-				t.Fatalf("shards=%d: %q exported %d times", shards, n, seen[n])
-			}
-		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "partial response") {
+		t.Fatalf("expected the partial flag after data to fail the request, got %v", err)
+	}
+	if len(got) != 2 || !labels.Equal(got[0], labels.FromStrings("job", "first")) || !labels.Equal(got[1], labels.FromStrings("job", "second")) {
+		t.Fatalf("unexpected label sets: %v", got)
 	}
 }
 
@@ -198,8 +221,6 @@ func TestClusterURLs(t *testing.T) {
 			_, _ = io.WriteString(w, "OK")
 		case strings.HasSuffix(r.URL.Path, "/api/v1/export"):
 			_, _ = io.WriteString(w, `{"metric":{"__name__":"m"},"values":[1],"timestamps":[1000]}`+"\n")
-		case strings.HasSuffix(r.URL.Path, "/api/v1/series/count"):
-			_, _ = io.WriteString(w, `{"status":"success","isPartial":false,"data":[3]}`)
 		default:
 			_, _ = io.WriteString(w, `{"status":"success","isPartial":false,"data":[]}`)
 		}
@@ -220,11 +241,8 @@ func TestClusterURLs(t *testing.T) {
 	_, _ = c.SeriesLabels(ctx, []string{AllSeriesSelector}, 0, 1000, 0)
 	_, _ = c.LabelNames(ctx, nil, 0, 1000, 0)
 	_, _ = c.LabelValues(ctx, "job", nil, 0, 1000, 0)
-	if n, err := c.SeriesCount(ctx); err != nil || n != 3 {
-		t.Fatalf("series count: %d %v", n, err)
-	}
 	want := []string{"/health", "/select/0/prometheus/api/v1/export", "/select/0/prometheus/api/v1/series",
-		"/select/0/prometheus/api/v1/labels", "/select/0/prometheus/api/v1/label/job/values", "/select/0/prometheus/api/v1/series/count"}
+		"/select/0/prometheus/api/v1/labels", "/select/0/prometheus/api/v1/label/job/values"}
 	if strings.Join(paths, " ") != strings.Join(want, " ") {
 		t.Fatalf("paths %v, want %v", paths, want)
 	}
@@ -240,10 +258,6 @@ func TestClusterURLs(t *testing.T) {
 
 func TestPartialResponsesAreErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/series/count") {
-			_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":[3]}`)
-			return
-		}
 		_, _ = io.WriteString(w, `{"status":"success","isPartial":true,"data":[]}`)
 	}))
 	defer srv.Close()
@@ -257,9 +271,6 @@ func TestPartialResponsesAreErrors(t *testing.T) {
 	}
 	if _, err := c.LabelValues(ctx, "job", nil, 0, 1000, 0); err == nil {
 		t.Error("label values: partial response accepted")
-	}
-	if _, err := c.SeriesCount(ctx); err == nil {
-		t.Error("series count: partial response accepted")
 	}
 }
 

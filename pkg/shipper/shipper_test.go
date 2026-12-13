@@ -33,7 +33,7 @@ import (
 const hour = int64(time.Hour / time.Millisecond)
 
 // fakeVM serves one series with a sample every 30s for any requested range and
-// counts export requests (one per block build with a single export shard).
+// counts export requests (one per block build).
 func fakeVM(t *testing.T) (*vm.Client, *atomic.Int64) {
 	t.Helper()
 	var exports atomic.Int64
@@ -49,8 +49,6 @@ func fakeVMWith(t *testing.T, exports *atomic.Int64, extra func(http.ResponseWri
 			return
 		}
 		switch r.URL.Path {
-		case "/api/v1/series/count":
-			_, _ = io.WriteString(w, `{"status":"success","data":[10]}`)
 		case "/api/v1/export":
 			exports.Add(1)
 			start, _ := strconv.ParseFloat(r.Form.Get("start"), 64)
@@ -87,6 +85,8 @@ type faultyBucket struct {
 	failChunkUploads int
 	// failExists: number of Exists calls that fail.
 	failExists int
+	// failDeletes: number of object deletions that fail.
+	failDeletes int
 	// uploads counts upload attempts of meta.json/chunks.
 	chunkUploads int
 	// failIndexUploads: number of index uploads that fail (not stored).
@@ -145,6 +145,17 @@ func (b *faultyBucket) Exists(ctx context.Context, name string) (bool, error) {
 }
 
 func (b *faultyBucket) set(fn func()) { b.mu.Lock(); fn(); b.mu.Unlock() }
+
+func (b *faultyBucket) Delete(ctx context.Context, name string) error {
+	b.mu.Lock()
+	if b.failDeletes > 0 {
+		b.failDeletes--
+		b.mu.Unlock()
+		return errors.New("injected delete failure")
+	}
+	b.mu.Unlock()
+	return b.Bucket.Delete(ctx, name)
+}
 
 func (b *faultyBucket) uploadCount(name string) int {
 	b.mu.Lock()
@@ -244,6 +255,31 @@ func TestShipsEachClosedWindowOnce(t *testing.T) {
 	assertOneBlockPerWindow(t, bkt, 3)
 	if exports.Load() != 3 {
 		t.Fatalf("want 3 window exports, got %d", exports.Load())
+	}
+}
+
+func TestFailedWindowExportIsNotUploaded(t *testing.T) {
+	c := &clock{t0}
+	bkt := objstore.NewInMemBucket()
+	s, exports := newShipper(t, t.TempDir(), bkt, c, func(o *Options) { o.ExportFormat = vm.FormatJSON })
+	s.vm = fakeVMWith(t, exports, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/api/v1/export" || r.Form.Get("start") != vm.FormatTime(w06) {
+			return false
+		}
+		// VictoriaMetrics can report an error after streaming some samples.
+		fmt.Fprintf(w, "{\"metric\":{\"__name__\":\"up\"},\"values\":[1],\"timestamps\":[%d]}\n", w06)
+		_, _ = io.WriteString(w, "cannot export: deadline exceeded\n")
+		return true
+	})
+	prepare(t, s)
+	if err := s.Sync(t.Context()); err == nil {
+		t.Fatal("expected the incomplete export to fail the window")
+	}
+	if s.InBucket(w06) || len(blocks(t, bkt)[w06]) != 0 || s.st.Inflight[key(w06)] != "" {
+		t.Fatal("incomplete export must not be uploaded or recorded as in flight")
+	}
+	if s.OldestUnshipped() != w06 || !s.UploadedWindow(w08) || !s.UploadedWindow(w10) {
+		t.Fatal("the failed window must stay live and must not prevent other windows from shipping")
 	}
 }
 
@@ -360,6 +396,9 @@ func TestFailedUploadRetriesSameBlock(t *testing.T) {
 		complete[ids[0]] = true
 	}
 	for name := range inner.Objects() {
+		if strings.HasPrefix(name, bucketMarkerPrefix) {
+			continue
+		}
 		if !complete[strings.SplitN(name, "/", 2)[0]] {
 			t.Fatalf("partial object left behind: %s", name)
 		}
@@ -519,18 +558,22 @@ func TestRestartResumesInterruptedUpload(t *testing.T) {
 }
 
 func TestRestartRebuildsWhenKeptBlockIsUnusable(t *testing.T) {
-	for name, tc := range map[string]struct {
-		damage func(t *testing.T, blockDir string)
-		mods   []func(*Options)
-	}{
-		"external labels changed": {mods: []func(*Options){func(o *Options) {
-			o.ExternalLabels = labels.FromStrings("cluster", "b", "prometheus_replica", "vm-0")
-		}}},
-		"local block damaged": {damage: func(t *testing.T, blockDir string) {
+	for name, damage := range map[string]func(*testing.T, string){
+		"local block has wrong labels": func(t *testing.T, blockDir string) {
+			p := filepath.Join(blockDir, blockbuilder.MetaFilename)
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, bytes.ReplaceAll(b, []byte(`"vm-0"`), []byte(`"vm-1"`)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"local block damaged": func(t *testing.T, blockDir string) {
 			if err := os.Truncate(filepath.Join(blockDir, "chunks", "000001"), 10); err != nil {
 				t.Fatal(err)
 			}
-		}},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -538,11 +581,9 @@ func TestRestartRebuildsWhenKeptBlockIsUnusable(t *testing.T) {
 			bkt := &faultyBucket{Bucket: inner}
 			c := &clock{t0}
 			id := interruptFirstUpload(t, dir, bkt, c)
-			if tc.damage != nil {
-				tc.damage(t, filepath.Join(dir, id))
-			}
+			damage(t, filepath.Join(dir, id))
 
-			s, exports := newShipper(t, dir, bkt, c, tc.mods...)
+			s, exports := newShipper(t, dir, bkt, c)
 			prepare(t, s)
 			if objects(t, inner, id+"/") != 0 {
 				t.Fatal("the partial upload must be deleted when its block can't be resumed")
@@ -665,21 +706,32 @@ func TestBucketScanIsReplicaAwareAndRequiresFullCoverage(t *testing.T) {
 	uploadMeta(t, bkt, map[string]string{}, w06+hour, w08, old, "")
 	// Other replica's raw block for 08:00-10:00: does not cover our data.
 	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-1"}, w08, w10, old, "")
-	// Our own block covering only half of 10:00-12:00.
-	uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-0"}, w10, w10+hour, old, "")
+	// Our own block covering only the second half of 10:00-12:00.
+	partial := uploadMeta(t, bkt, map[string]string{"prometheus_replica": "vm-0"}, w10+hour, w10+2*hour, old, "")
 
-	s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
+	c := &clock{t0}
+	s, exports := newShipper(t, t.TempDir(), bkt, c)
 	prepare(t, s)
-	if err := s.Sync(ctx); err != nil {
-		t.Fatal(err)
+	if err := s.Sync(ctx); err == nil || !strings.Contains(err.Error(), partial) {
+		t.Fatalf("expected the partial block to be reported, got %v", err)
 	}
 	for _, c := range []struct {
 		w    int64
 		want string
-	}{{w06, statusCovered}, {w08, statusUploaded}, {w10, statusUploaded}} {
+	}{{w06, statusCovered}, {w08, statusUploaded}, {w10, ""}} {
 		if st, _ := s.WindowStatus(c.w); st != c.want {
 			t.Errorf("window %s: status %q, want %q", time.UnixMilli(c.w).UTC(), st, c.want)
 		}
+	}
+	if !s.InBucket(w06) || s.UploadedWindow(w06) || !s.UploadedWindow(w08) {
+		t.Fatal("covered windows count for handoff, but only own uploads can be aligned")
+	}
+	if exports.Load() != 1 || len(blocks(t, bkt)[w10]) != 0 {
+		t.Fatal("the conflicted window must not be built or uploaded")
+	}
+	c.t = c.t.Add(31 * time.Minute)
+	if got := s.OldestUnshipped(); got != w10 {
+		t.Fatalf("the conflicted window must still be served live, oldest = %v", time.UnixMilli(got))
 	}
 
 	// Unreadable metadata: fail closed.
@@ -687,6 +739,59 @@ func TestBucketScanIsReplicaAwareAndRequiresFullCoverage(t *testing.T) {
 	s2, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
 	if err := s2.Prepare(ctx); err == nil {
 		t.Fatal("expected the scan to fail on unreadable meta.json")
+	}
+}
+
+func TestRestartDoesNotResumeAnOverlappingUpload(t *testing.T) {
+	dir := t.TempDir()
+	inner := objstore.NewInMemBucket()
+	bkt := &faultyBucket{Bucket: inner}
+	c := &clock{t0}
+	kept := interruptFirstUpload(t, dir, bkt, c)
+	conflict := uploadMeta(t, bkt, ext.Map(), w06, w06+hour, t0.Add(-time.Hour), "")
+	s, exports := newShipper(t, dir, bkt, c)
+	prepare(t, s)
+	if err := s.Sync(t.Context()); err == nil || !strings.Contains(err.Error(), conflict) {
+		t.Fatalf("expected overlap with %s, got %v", conflict, err)
+	}
+	if exists, err := bkt.Exists(t.Context(), kept+"/meta.json"); err != nil || exists {
+		t.Fatalf("conflicted upload was committed: exists=%t, err=%v", exists, err)
+	}
+	if exports.Load() != 2 || !s.UploadedWindow(w08) || !s.UploadedWindow(w10) {
+		t.Fatal("unrelated windows must still ship")
+	}
+}
+
+func TestFullCoverageCleansUpSupersededUpload(t *testing.T) {
+	dir := t.TempDir()
+	inner := objstore.NewInMemBucket()
+	bkt := &faultyBucket{Bucket: inner}
+	c := &clock{t0}
+	kept := interruptFirstUpload(t, dir, bkt, c)
+	cover := uploadMeta(t, bkt, ext.Map(), w06, w06+2*hour, t0.Add(-time.Hour), "")
+	s, exports := newShipper(t, dir, bkt, c)
+	prepare(t, s)
+	bkt.set(func() { bkt.failDeletes = 1 })
+	if err := s.Sync(t.Context()); err == nil || !strings.Contains(err.Error(), "delete partial upload") {
+		t.Fatalf("expected cleanup failure, got %v", err)
+	}
+	if s.st.Inflight[key(w06)] != kept || !s.hasKeptBlock(w06, kept) {
+		t.Fatal("cleanup failure must leave the interrupted upload recorded")
+	}
+	c.t = c.t.Add(2 * time.Minute)
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.st.Windows[key(w06)].Status != statusCovered || s.st.Inflight[key(w06)] != "" || exports.Load() != 2 {
+		t.Fatalf("covered window not skipped after cleanup: %+v, exports=%d", s.st, exports.Load())
+	}
+	for name := range inner.Objects() {
+		if strings.HasPrefix(name, kept+"/") {
+			t.Fatalf("superseded partial object left behind: %s", name)
+		}
+	}
+	if exists, err := bkt.Exists(t.Context(), cover+"/meta.json"); err != nil || !exists {
+		t.Fatalf("covering block not preserved: exists=%t, err=%v", exists, err)
 	}
 }
 
@@ -767,6 +872,100 @@ func TestUnusableStateIsMovedAside(t *testing.T) {
 			}
 			if int(exports.Load()) != len(after)-len(before) {
 				t.Fatalf("only missing windows may be built: %d exports for %d new windows", exports.Load(), len(after)-len(before))
+			}
+		})
+	}
+}
+
+func TestStateIdentityMismatch(t *testing.T) {
+	s, _ := newShipper(t, t.TempDir(), objstore.NewInMemBucket(), &clock{t0})
+	prepare(t, s)
+	if err := s.update(func(st *state) { st.Windows[key(w06)] = windowState{Status: statusUploaded} }); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Options){
+		"labels":   func(o *Options) { o.ExternalLabels = labels.FromStrings("prometheus_replica", "vm-1") },
+		"duration": func(o *Options) { o.BlockDuration = 4 * time.Hour },
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := s.opts
+			change(&opts)
+			_, err := New(s.logger, s.vm, s.bkt, opts, prometheus.NewRegistry())
+			if err == nil || !strings.Contains(err.Error(), "different external label set or block duration") {
+				t.Fatalf("expected state identity error, got %v", err)
+			}
+		})
+	}
+	// The failed starts did not clear or rewrite the state of the original stream.
+	restarted, err := New(s.logger, s.vm, s.bkt, s.opts, prometheus.NewRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare(t, restarted)
+	if !restarted.UploadedWindow(w06) {
+		t.Fatal("original window state lost")
+	}
+}
+
+func TestStateBoundToBucketAndPrefix(t *testing.T) {
+	dir, clock := t.TempDir(), &clock{t0}
+	bkt := objstore.NewInMemBucket()
+	open := func(bucket objstore.Bucket, prefix string) *Shipper {
+		s, _ := newShipper(t, dir, objstore.NewPrefixedBucket(bucket, prefix), clock, func(o *Options) { o.ScanBucket = false })
+		return s
+	}
+	s := open(bkt, "original")
+	prepare(t, s)
+	if err := s.update(func(st *state) {
+		st.Floor = w06
+		st.Windows[key(w06)] = windowState{Status: statusUploaded}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	marker := s.st.BucketMarker
+	for _, other := range []*Shipper{open(objstore.NewInMemBucket(), "original"), open(bkt, "new-prefix")} {
+		if err := other.Prepare(t.Context()); err == nil || !strings.Contains(err.Error(), "is missing from the configured bucket/prefix") {
+			t.Fatalf("expected destination mismatch, got %v", err)
+		}
+		if err := other.Sync(t.Context()); err == nil {
+			t.Fatal("sync must not bypass destination check")
+		}
+		if other.InBucket(w06) || other.UploadedWindow(w06) || other.OldestUnshipped() != t0.Add(-other.opts.Retention).UnixMilli() {
+			t.Fatal("an unverified bucket must not cut off live queries")
+		}
+	}
+	resumed := open(bkt, "original") // a new client for the same destination
+	prepare(t, resumed)
+	if !resumed.UploadedWindow(w06) || resumed.st.BucketMarker != marker {
+		t.Fatal("the original state and marker should still be in use")
+	}
+}
+
+func TestUnboundStateRejectedWithoutChanges(t *testing.T) {
+	for _, version := range []int{1, 2, stateVersion} {
+		t.Run(fmt.Sprintf("version_%d", version), func(t *testing.T) {
+			bkt := objstore.NewInMemBucket()
+			s, _ := newShipper(t, t.TempDir(), bkt, &clock{t0})
+			st := s.st.clone()
+			st.Version = version
+			st.Floor = w06
+			st.Windows[key(w06)] = windowState{Status: statusUploaded, ULID: ulid.Make().String()}
+			if err := s.writeState(st); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(s.statePath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = New(s.logger, s.vm, bkt, s.opts, prometheus.NewRegistry())
+			if err == nil || !strings.Contains(err.Error(), "no supported bucket binding") || !strings.Contains(err.Error(), "new --shipper.dir") {
+				t.Fatalf("expected an error with recovery instructions, got %v", err)
+			}
+			if after, err := os.ReadFile(s.statePath()); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("rejected state was changed: %s (%v)", after, err)
+			}
+			if len(bkt.Objects()) != 0 {
+				t.Fatal("rejecting state must not create a bucket binding")
 			}
 		})
 	}

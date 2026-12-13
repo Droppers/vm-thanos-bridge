@@ -21,9 +21,9 @@ A `Series()` request from Thanos Query goes through these steps:
 1. **Matchers become a selector.** Label matchers become a VictoriaMetrics series selector. Matchers
    on the bridge's external labels (such as `prometheus_replica`) are evaluated by the bridge, because
    VictoriaMetrics doesn't store them.
-2. **The bridge waits for an export slot.** At most `--store.max-concurrent-series` exports run at
-   once (4 by default), which bounds the load and memory on VictoriaMetrics. Waiting requests show up
-   in `vmbridge_store_series_waiting`.
+2. **The bridge limits concurrent work.** At most `--store.max-concurrent-series` exports run at once
+   (4 by default), which bounds the load and memory on VictoriaMetrics. Exports waiting for a slot
+   show up in `vmbridge_store_series_waiting`.
 3. **VictoriaMetrics exports the samples.** By default the bridge uses the native export
    (`/api/v1/export/native`): VictoriaMetrics sends its storage blocks as they are on disk, and the
    bridge decodes them without parsing text. If a native export can't be decoded, the bridge switches
@@ -32,7 +32,7 @@ A `Series()` request from Thanos Query goes through these steps:
 4. **Samples are trimmed and re-encoded.** Samples outside the requested range are dropped, and a
    series' fragments are joined. Samples are then encoded into Prometheus XOR chunks of at most 120
    samples. Chunks are cut at the same epoch-aligned window boundaries as the shipped blocks, so the
-   bridge and Store Gateway produce identical chunks for the same window (see
+   bridge and Store Gateway can produce identical chunks when they have the same samples (see
    [Hand-off to Store Gateway](#hand-off-to-store-gateway)).
 5. **Series are sorted and streamed.** The external labels are added, and series are sorted by labels
    and streamed back. Sorting uses up to `--store.sort-buffer-mb` (64 MiB) per call and spills to
@@ -127,9 +127,9 @@ block is validated while decoding. If a native export can't be decoded, or the e
 the window is built again from the JSON export (with `reduce_mem_usage`), and JSON is used from then
 on (`vmbridge_shipper_native_export_fallbacks_total`).
 
-On large instances, each window is exported in several requests, split by metric name. In automatic
-mode (`--shipper.export-shards=0`), the bridge asks VictoriaMetrics for the series count and aims for
-about `--shipper.series-per-shard` series (1 million) per request.
+Each build streams all series in the window without consulting a metric-name listing, which
+VictoriaMetrics can silently cap. If an export fails, the builder discards the incomplete result
+and the shipper does not mark the window as uploaded.
 
 Both export formats stream storage blocks, so a series arrives in several fragments, mostly right
 after each other. The bridge joins them before encoding, holding up to `--shipper.coalesce-samples`
@@ -159,12 +159,12 @@ This gives Store Gateway time to load the block. Thanos Store Gateway checks the
 minutes by default (`--sync-block-duration`), and Thanos Query then has to notice the bridge's new
 time range.
 
-During the hand-off, both the bridge and Store Gateway serve the window. The bridge cuts chunks at the
-same window boundaries as the uploaded block, extends exports to the whole window for windows that
-are already in the bucket, and uses the same xxhash64 chunk hashes as Store Gateway. Thanos Query
-therefore sees identical chunks from both and drops the duplicates, instead of deduplicating two
-overlapping streams. Results don't depend on where a query starts or on how Query Frontend splits and
-caches it.
+During the hand-off, both the bridge and Store Gateway can serve the window. For windows this
+shipper uploaded, the bridge extends exports to the whole window and cuts chunks at the same
+boundaries as the uploaded block. With unchanged samples, the chunks and their hashes match, and
+Thanos Query drops the duplicates. Late writes or changes from storage merges can make the chunks
+differ; then Thanos Query handles the overlap normally. Existing blocks that merely cover the same
+time range, such as replica-deduplicated compactor output, don't establish matching chunk boundaries.
 
 ### Shipping guarantees
 
@@ -182,11 +182,13 @@ caches it.
   `--shipper.max-backoff`. An object storage error pauses the whole shipper, so an outage neither
   re-exports every pending window from VictoriaMetrics again and again nor fills the disk with built
   blocks.
-- **No overlapping uploads.** On start, the shipper scans the bucket (`--shipper.scan-bucket`). Only
+- **Overlap checks.** On start, the shipper scans the bucket (`--shipper.scan-bucket`). Only
   blocks of its own replica, or blocks Compactor produced from them (replica labels removed, or
   `prometheus_replica="deduped"`), count as coverage. Blocks marked for deletion don't, and a window
-  must be covered completely. The scan fails closed: if metadata or deletion markers can't be read,
-  shipping stops instead of risking duplicates.
+  must be covered completely to be skipped. If a block with the same external labels only partly
+  covers a window, the shipper logs its ULID and leaves that window queryable from VictoriaMetrics
+  rather than writing an overlapping block. Resolve the overlap and restart the shipper to rescan.
+  The scan fails closed: if metadata or deletion markers can't be read, shipping pauses.
 - **Durable state.** The shipper's state is written with fsync and copy-on-write: the in-memory state
   only changes after a successful write. An unusable state file (corrupt, or from a newer version) is
   moved aside, and the shipper recovers from the bucket scan.
