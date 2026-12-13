@@ -1,0 +1,4 @@
+# Replace with your vmselect Service. Use one release per tenant.
+vmURL: http://vmselect-example.monitoring.svc:8481/select/0/prometheus
+# Optional: targetsURL: http://vmagent-example.monitoring.svc:8429
+# Optional: rulesURL: http://vmalert-example.monitoring.svc:8080

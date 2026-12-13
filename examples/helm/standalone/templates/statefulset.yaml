@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "vm-thanos-bridge.selectorLabels" . | nindent 4 }}
+spec:
+  serviceName: {{ .Release.Name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "vm-thanos-bridge.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vm-thanos-bridge.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 330
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: bridge
+          image: {{ .Values.image | default (printf "ghcr.io/droppers/vm-thanos-bridge:%s" .Chart.AppVersion) | quote }}
+          args:
+            - run
+            - {{ printf "--vm.url=%s" (required "set vmURL to the VictoriaMetrics read endpoint" .Values.vmURL) | quote }}
+            - {{ printf "--label=vm_source=%s/%s" .Release.Namespace .Release.Name | quote }}
+            - --objstore.config-file=/etc/thanos/bucket.yaml
+            - --shipper.dir=/data/bridge
+            - --store.retention=48h
+            {{- with .Values.targetsURL }}
+            - {{ printf "--targets.url=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.rulesURL }}
+            - {{ printf "--rules.url=%s" . | quote }}
+            {{- end }}
+            {{- range $name, $value := .Values.externalLabels }}
+            {{- if eq $name "vm_source" }}
+            {{- fail (printf "%s is set by the example; do not override it in externalLabels" $name) }}
+            {{- end }}
+            - {{ printf "--label=%s=%v" $name $value | quote }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - {name: GOMEMLIMIT, value: 400MiB}
+          ports:
+            - {name: grpc, containerPort: 10901}
+            - {name: http, containerPort: 10902}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: objstore, mountPath: /etc/thanos, readOnly: true}
+      volumes:
+        - name: objstore
+          secret:
+            secretName: {{ .Values.objstoreSecret | quote }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.storage.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size | quote }}

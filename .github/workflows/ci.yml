@@ -82,6 +82,24 @@ jobs:
           echo "$PWD/${archive%.tar.gz}" >> "$GITHUB_PATH"
       - run: make smoke
 
+  helm-examples:
+    name: Render Helm examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - working-directory: examples/helm
+        run: |
+          helm template vm-single victoria-metrics-single \
+            --repo https://victoriametrics.github.io/helm-charts --version 0.53.0 \
+            -n monitoring -f victoria-metrics-single/values.yaml >/dev/null
+          for source in vmsingle vmcluster; do
+            helm lint ./standalone -f "values-$source.yaml"
+            helm template "bridge-$source" ./standalone -n monitoring -f "values-$source.yaml" >/dev/null
+          done
+
   native-format:
     name: Native export format (VictoriaMetrics ${{ matrix.vm }})
     runs-on: ubuntu-latest

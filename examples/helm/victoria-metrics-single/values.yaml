@@ -1,0 +1,88 @@
+# For victoria-metrics-single chart 0.53.0 (VictoriaMetrics v1.158.0).
+# Fresh installs only: this puts VM data in the 'vm' subdirectory of each PVC.
+rbac:
+  create: false # the example only scrapes localhost
+serviceAccount:
+  automountToken: false
+
+server:
+  mode: statefulSet
+  fullnameOverride: vm-single
+  replicaCount: 2
+  retentionPeriod: 3d
+  terminationGracePeriodSeconds: 330
+  podLabels:
+    vm-thanos-bridge-discovery: vm-single
+  podSecurityContext:
+    enabled: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: {type: RuntimeDefault}
+  persistentVolume:
+    enabled: true
+    subPath: vm
+    size: 16Gi
+  extraArgs:
+    memory.allowedPercent: 40
+  resources:
+    requests: {cpu: 500m, memory: 2Gi}
+    limits: {memory: 4Gi}
+  scrape:
+    enabled: true
+    config:
+      global:
+        scrape_interval: 15s
+      scrape_configs:
+        - job_name: victoriametrics
+          static_configs:
+            - targets: [localhost:8428]
+  extraContainers:
+    - name: bridge
+      image: ghcr.io/droppers/vm-thanos-bridge:v0.1.0
+      args:
+        - run
+        - --vm.url=http://localhost:8428
+        - --label=vm_source=vm-single
+        - --label=vm_replica=$(POD_NAME) # added by the bridge, not VictoriaMetrics
+        - --replica-label=vm_replica
+        - --objstore.config-file=/etc/thanos/bucket.yaml
+        - --shipper.dir=/data/bridge
+        - --store.retention=48h
+        - --shipper.stagger-per-ordinal=30m
+      env:
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - {name: GOMEMLIMIT, value: 400MiB}
+      ports:
+        - {name: bridge-grpc, containerPort: 10901}
+        - {name: bridge-http, containerPort: 10902}
+      readinessProbe:
+        httpGet: {path: /-/ready, port: bridge-http}
+      resources:
+        requests: {cpu: 50m, memory: 256Mi}
+        limits: {memory: 1Gi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        # server-volume is the claim template name in chart 0.53.0.
+        - {name: server-volume, mountPath: /data}
+        - {name: objstore, mountPath: /etc/thanos, readOnly: true}
+  extraVolumes:
+    - name: objstore
+      secret: {secretName: vm-objstore}
+
+extraObjects:
+  - apiVersion: v1
+    kind: Service
+    metadata:
+      name: vm-single-bridge
+    spec:
+      clusterIP: None
+      selector:
+        vm-thanos-bridge-discovery: vm-single
+      ports:
+        - {name: grpc, port: 10901, targetPort: bridge-grpc}

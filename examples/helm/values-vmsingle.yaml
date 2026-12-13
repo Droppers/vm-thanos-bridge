@@ -1,0 +1,3 @@
+# Replace with the Service and namespace of your existing VMSingle.
+vmURL: http://vmsingle-example.monitoring.svc:8429
+# Optional: rulesURL: http://vmalert-example.monitoring.svc:8080

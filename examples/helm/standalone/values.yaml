@@ -1,0 +1,16 @@
+# Use one Helm release per source (and per VMCluster tenant).
+vmURL: ""
+targetsURL: ""
+rulesURL: ""
+externalLabels: {}
+
+# Defaults to the version pinned in Chart.yaml.
+image: ""
+objstoreSecret: vm-objstore # key: bucket.yaml
+storage:
+  size: 10Gi
+  storageClassName: "" # use the cluster default
+resources:
+  requests: {cpu: 50m, memory: 256Mi}
+  limits: {memory: 1Gi}
+extraArgs: []

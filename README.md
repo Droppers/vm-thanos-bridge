@@ -113,7 +113,9 @@ account. To stop it and delete the demo data, run `docker compose down -v`.
 
 Use the [Kubernetes example](examples/kubernetes) if you already run Thanos
 on Kubernetes. It deploys two single-node VictoriaMetrics replicas, each
-with a bridge and its own persistent volume.
+with a bridge and its own persistent volume. The [Helm examples](examples/helm)
+cover the upstream `victoria-metrics-single` chart and existing `VMSingle`
+or `VMCluster` installations, including `victoria-metrics-k8s-stack`.
 
 For a single-node setup, a bridge running alongside VictoriaMetrics and
 `vmalert` can start with:
