@@ -9,15 +9,37 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+### Added
+
+- Helm examples (`examples/helm`): the bridge as a sidecar in the `victoria-metrics-single` chart,
+  and a standalone chart for an existing `VMSingle` or, per tenant, `VMCluster`.
+
 ### Changed
 
-- StoreAPI requests that the caller cancels (for example a query Thanos Query no longer needs) no
-  longer count as failures: `vmbridge_store_requests_total` has `result="canceled"` for them and
-  `result="deadline_exceeded"` for timeouts, instead of `error`, and they return gRPC `Canceled` or
-  `DeadlineExceeded` instead of `Unavailable`. Cancellations are logged at debug level. Alerts on
-  `result="error"` no longer include timeouts; the
-  [suggested alert](docs/monitoring.md#suggested-alerts) now counts `error` and
-  `deadline_exceeded` and leaves out `canceled`.
+- The shipper state is bound to its bucket and prefix, external labels, and block duration, with a
+  marker file under `vmbridge-state/` in the bucket. The bridge needs read and write access there.
+- Each window is exported in one request.
+- StoreAPI requests that the caller cancels no longer count as failures:
+  `vmbridge_store_requests_total` has `result="canceled"` for them and `result="deadline_exceeded"`
+  for timeouts, and they return gRPC `Canceled` or `DeadlineExceeded` instead of `Unavailable`.
+
+### Removed
+
+- `--shipper.export-shards` and `--shipper.series-per-shard` (`run`), and `--shards`
+  (`build-block`).
+
+### Fixed
+
+- Blocks could miss series: the sharded window export relied on a metric-name listing that
+  VictoriaMetrics can silently cap. An export that fails now fails the window instead of uploading
+  an incomplete block.
+- A block with the same external labels that only partly covers a window is reported, and the
+  window stays queryable from VictoriaMetrics instead of getting an overlapping block. Partial
+  uploads from failed attempts are resumed or deleted.
+- During a hand-off, the StoreAPI only reproduces the block's chunk cuts for windows this bridge
+  uploaded itself.
+- Label-only `Series()` calls fail when VictoriaMetrics marks a series response as partial.
+- On shutdown, the gRPC server stops within 5 seconds.
 
 ## [0.1.0] - 2026-12-12
 
