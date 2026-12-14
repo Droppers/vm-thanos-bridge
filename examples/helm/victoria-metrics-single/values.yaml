@@ -40,7 +40,7 @@ server:
             - targets: [localhost:8428]
   extraContainers:
     - name: bridge
-      image: ghcr.io/droppers/vm-thanos-bridge:v0.1.0
+      image: ghcr.io/droppers/vm-thanos-bridge:v0.1.1
       args:
         - run
         - --vm.url=http://localhost:8428

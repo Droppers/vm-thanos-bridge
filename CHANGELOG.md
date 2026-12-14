@@ -9,6 +9,11 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-14
+
+Tested with VictoriaMetrics v1.158.0 (single-node and cluster) and Thanos v0.42.5. The container
+image is `ghcr.io/droppers/vm-thanos-bridge:v0.1.1`.
+
 ### Added
 
 - Helm examples (`examples/helm`): the bridge as a sidecar in the `victoria-metrics-single` chart,
@@ -53,5 +58,6 @@ linux/arm64); binaries for Linux and macOS are attached to the release. See the
 configuration, monitoring, and
 [limitations](https://github.com/Droppers/vm-thanos-bridge/blob/v0.1.0/docs/compatibility.md#limitations).
 
-[Unreleased]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Droppers/vm-thanos-bridge/releases/tag/v0.1.0

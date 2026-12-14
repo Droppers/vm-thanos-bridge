@@ -2,7 +2,7 @@
 
 These examples assume you already have Thanos Query, Store Gateway, Compactor,
 and a bucket. They don't install or manage those components. The examples pin
-the bridge to the published `v0.1.0` image; they don't use a development tag.
+the bridge to the published `v0.1.1` image; they don't use a development tag.
 
 | VictoriaMetrics setup | Example |
 |---|---|
