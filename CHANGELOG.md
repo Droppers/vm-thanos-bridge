@@ -9,6 +9,16 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+### Changed
+
+- StoreAPI requests that the caller cancels (for example a query Thanos Query no longer needs) no
+  longer count as failures: `vmbridge_store_requests_total` has `result="canceled"` for them and
+  `result="deadline_exceeded"` for timeouts, instead of `error`, and they return gRPC `Canceled` or
+  `DeadlineExceeded` instead of `Unavailable`. Cancellations are logged at debug level. Alerts on
+  `result="error"` no longer include timeouts; the
+  [suggested alert](docs/monitoring.md#suggested-alerts) now counts `error` and
+  `deadline_exceeded` and leaves out `canceled`.
+
 ## [0.1.0] - 2026-12-12
 
 Initial release.

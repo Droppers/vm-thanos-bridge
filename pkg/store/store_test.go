@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/prometheus/prometheus/model/labels"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -273,6 +275,67 @@ func TestLabelValues(t *testing.T) {
 		Matchers: []*thanospb.LabelMatcher{eq("job", "none")}})
 	if err != nil || len(lv.GetValues()) != 0 {
 		t.Fatalf("empty label values: %v %v", lv, err)
+	}
+}
+
+func TestLabelRequestOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		code   codes.Code
+		result string
+		log    string
+	}{
+		{codes.OK, "success", ""},
+		{codes.Canceled, "canceled", `level=DEBUG msg="store request canceled"`},
+		{codes.DeadlineExceeded, "deadline_exceeded", `level=WARN msg="store request deadline exceeded"`},
+		{codes.Unavailable, "error", `level=WARN msg="store request failed"`},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.code == codes.Unavailable {
+					http.Error(w, "backend unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, `{"status":"success","data":["up"]}`)
+			}))
+			defer backend.Close()
+			client, err := vm.New(backend.URL, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			registry := prometheus.NewRegistry()
+			st := New(client, Options{Retention: time.Hour, TmpDir: t.TempDir()}, logger, registry)
+			ctx := context.Background()
+			switch tc.code {
+			case codes.Canceled:
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			case codes.DeadlineExceeded:
+				expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx = expired
+			}
+			end := time.Now().UnixMilli()
+			if _, err := st.LabelNames(ctx, &thanospb.LabelNamesRequest{End: end}); status.Code(err) != tc.code {
+				t.Errorf("LabelNames: got %v, want %v", err, tc.code)
+			}
+			if _, err := st.LabelValues(ctx, &thanospb.LabelValuesRequest{End: end, Label: "__name__"}); status.Code(err) != tc.code {
+				t.Errorf("LabelValues: got %v, want %v", err, tc.code)
+			}
+			want := fmt.Sprintf(`# HELP vmbridge_store_requests_total StoreAPI requests by method and result.
+# TYPE vmbridge_store_requests_total counter
+vmbridge_store_requests_total{method="label_names",result=%q} 1
+vmbridge_store_requests_total{method="label_values",result=%q} 1
+`, tc.result, tc.result)
+			if err := testutil.GatherAndCompare(registry, strings.NewReader(want), "vmbridge_store_requests_total"); err != nil {
+				t.Error(err)
+			}
+			if (tc.log == "" && logs.Len() != 0) || (tc.log != "" && strings.Count(logs.String(), tc.log) != 2) {
+				t.Errorf("unexpected logs: %s", &logs)
+			}
+		})
 	}
 }
 

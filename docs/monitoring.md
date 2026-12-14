@@ -47,7 +47,7 @@ The `result` label of `vmbridge_shipper_windows_total`:
 
 | Metric | Type | Description |
 |---|---|---|
-| `vmbridge_store_requests_total{method,result}` | counter | StoreAPI requests. `method` is `series`, `label_names`, or `label_values`; `result` is `success` or `error` |
+| `vmbridge_store_requests_total{method,result}` | counter | StoreAPI requests. `method` is `series`, `label_names`, or `label_values`; `result` is `success`, `canceled`, `deadline_exceeded`, or `error` |
 | `vmbridge_store_request_duration_seconds{method}` | histogram | StoreAPI request duration |
 | `vmbridge_store_series_per_request` | histogram | Series returned per `Series()` call |
 | `vmbridge_store_samples_per_request` | histogram | Samples read per `Series()` call |
@@ -88,11 +88,11 @@ groups:
         expr: increase(vmbridge_shipper_windows_total{result="failed"}[1h]) > 2
         labels: {severity: warning}
 
-      # Thanos Query gets errors from the bridge.
+      # StoreAPI failures and timeouts, excluding canceled requests.
       - alert: VMBridgeStoreErrors
         expr: |
-          sum by (job, instance) (rate(vmbridge_store_requests_total{result="error"}[5m]))
-            / sum by (job, instance) (rate(vmbridge_store_requests_total[5m])) > 0.05
+          sum by (job, instance) (rate(vmbridge_store_requests_total{result=~"error|deadline_exceeded"}[5m]))
+            / sum by (job, instance) (rate(vmbridge_store_requests_total{result!="canceled"}[5m])) > 0.05
         for: 10m
         labels: {severity: warning}
 

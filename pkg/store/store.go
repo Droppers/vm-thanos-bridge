@@ -725,7 +725,7 @@ func (s *Store) exportFormat() vm.ExportFormat {
 	return f
 }
 
-// unavailable maps export errors to gRPC errors (sinks' own status errors pass).
+// unavailable maps VictoriaMetrics errors to gRPC errors, preserving status and context errors.
 func unavailable(err error) error {
 	if err == nil {
 		return nil
@@ -766,7 +766,7 @@ func (s *Store) LabelNames(ctx context.Context, r *thanospb.LabelNamesRequest) (
 	}
 	names, err := s.vm.LabelNames(ctx, selectors, mint, r.GetEnd(), vmLimit)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+		return nil, unavailable(err)
 	}
 	if len(names) > 0 {
 		s.opts.ExternalLabels.Range(func(l labels.Label) {
@@ -826,23 +826,25 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 
 	vals, err := s.vm.LabelValues(ctx, r.GetLabel(), selectors, mint, r.GetEnd(), int(r.GetLimit()))
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, err.Error())
+		return nil, unavailable(err)
 	}
 	sort.Strings(vals)
 	return &thanospb.LabelValuesResponse{Values: vals}, nil
 }
 
-func result(err error) string {
-	if err != nil {
-		return "error"
-	}
-	return "success"
-}
-
 func (s *Store) observe(method string, start time.Time, err error) {
 	s.duration.WithLabelValues(method).Observe(time.Since(start).Seconds())
-	s.requests.WithLabelValues(method, result(err)).Inc()
-	if err != nil {
+	switch status.Code(err) {
+	case codes.OK:
+		s.requests.WithLabelValues(method, "success").Inc()
+	case codes.Canceled:
+		s.requests.WithLabelValues(method, "canceled").Inc()
+		s.logger.Debug("store request canceled", "method", method, "err", err)
+	case codes.DeadlineExceeded:
+		s.requests.WithLabelValues(method, "deadline_exceeded").Inc()
+		s.logger.Warn("store request deadline exceeded", "method", method, "err", err)
+	default:
+		s.requests.WithLabelValues(method, "error").Inc()
 		s.logger.Warn("store request failed", "method", method, "err", err)
 	}
 }
