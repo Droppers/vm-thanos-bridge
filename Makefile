@@ -4,7 +4,7 @@ REGISTRY ?=
 VERSION  ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: test bench build linux image push dist proto-tools proto proto-check shardcheck smoke e2e
+.PHONY: test bench build linux image push dist proto-tools proto proto-check shardcheck smoke e2e e2e-histograms
 test:
 	go test ./...
 
@@ -15,6 +15,7 @@ bench:
 build:
 	go build -ldflags='-X main.version=$(VERSION)' -o bin/vm-thanos-bridge ./cmd/vm-thanos-bridge
 	go build -o bin/loadgen ./cmd/loadgen
+	go build -o bin/histgen ./hack/histgen
 
 linux:
 	for a in amd64 arm64; do CGO_ENABLED=0 GOOS=linux GOARCH=$$a go build -trimpath -ldflags='$(LDFLAGS)' -o bin/vm-thanos-bridge-linux-$$a ./cmd/vm-thanos-bridge; done
@@ -74,3 +75,8 @@ smoke: build
 # Full Thanos lifecycle with bridge-built blocks (needs docker): compaction, downsampling, bucket verify.
 e2e: build
 	bash test/e2e-compaction.sh
+
+# Native histograms rebuilt from vmrange buckets vs a reference Prometheus, through compaction and
+# downsampling. Needs local binaries: VM_BIN, THANOS_BIN, PROMETHEUS_BIN (see docs/native-histograms.md).
+e2e-histograms: build
+	bash test/e2e-native-histograms.sh

@@ -10,6 +10,7 @@ more depth.
 | [Commands](commands.md) | `promconfig-sync`, `build-block`, `verify`, and `version` |
 | [Monitoring](monitoring.md) | Endpoints, metrics, suggested alerts, and troubleshooting |
 | [Performance and sizing](performance.md) | Where CPU and memory go, measurements, and tuning |
+| [Native histograms](native-histograms.md) | Serving VictoriaMetrics' `vmrange` histograms as native histograms |
 | [Compatibility and limitations](compatibility.md) | Tested versions, the APIs the bridge relies on, and where results differ from Prometheus |
 | [Development](development.md) | Building, testing, CI, and releases |
 

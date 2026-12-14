@@ -13,6 +13,7 @@ import (
 	"sort"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/prometheus/prometheus/model/histogram"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"google.golang.org/grpc"
@@ -81,12 +82,23 @@ type decodedSeries struct {
 	lset      labels.Labels
 	samples   []sample
 	conflicts int
-	chunks    map[chunkRef][]byte // chunks overlapping [mint, maxt] by bounds
+	chunks    map[chunkRef]rawChunk // chunks overlapping [mint, maxt] by bounds
 }
 
 type chunkRef struct {
 	minT, maxT int64
 	hash       uint64
+}
+
+type rawChunk struct {
+	enc  chunkenc.Encoding
+	data []byte
+}
+
+var chunkEncodings = map[thanospb.Chunk_Encoding]chunkenc.Encoding{
+	thanospb.Chunk_XOR:             chunkenc.EncXOR,
+	thanospb.Chunk_HISTOGRAM:       chunkenc.EncHistogram,
+	thanospb.Chunk_FLOAT_HISTOGRAM: chunkenc.EncFloatHistogram,
 }
 
 // seriesSet is a decoded Series() response.
@@ -129,7 +141,7 @@ func collectSeries(stream grpc.ServerStreamingClient[thanospb.SeriesResponse], m
 		first, prev = false, lset
 		d := set.series[key]
 		if d == nil {
-			d = &decodedSeries{lset: lset, chunks: map[chunkRef][]byte{}}
+			d = &decodedSeries{lset: lset, chunks: map[chunkRef]rawChunk{}}
 			set.series[key] = d
 			set.order = append(set.order, key)
 		}
@@ -141,7 +153,8 @@ func collectSeries(stream grpc.ServerStreamingClient[thanospb.SeriesResponse], m
 			if raw == nil {
 				return fmt.Errorf("series %s: chunk without raw data", key)
 			}
-			if raw.GetType() != thanospb.Chunk_XOR {
+			enc, ok := chunkEncodings[raw.GetType()]
+			if !ok {
 				return fmt.Errorf("series %s: unsupported chunk encoding %v", key, raw.GetType())
 			}
 			h := xxhash.Sum64(raw.GetData())
@@ -149,21 +162,16 @@ func collectSeries(stream grpc.ServerStreamingClient[thanospb.SeriesResponse], m
 				set.badHash++
 			}
 			if c.GetMaxTime() >= mint && c.GetMinTime() <= maxt {
-				d.chunks[chunkRef{c.GetMinTime(), c.GetMaxTime(), h}] = raw.GetData()
+				d.chunks[chunkRef{c.GetMinTime(), c.GetMaxTime(), h}] = rawChunk{enc, raw.GetData()}
 			}
-			chk, err := chunkenc.FromData(chunkenc.EncXOR, raw.GetData())
+			all, err := decodeSamples(enc, raw.GetData())
 			if err != nil {
 				return fmt.Errorf("series %s: %w", key, err)
 			}
-			it := chk.Iterator(nil)
-			for it.Next() == chunkenc.ValFloat {
-				t, v := it.At()
-				if t >= mint && t <= maxt {
-					d.samples = append(d.samples, sample{t, math.Float64bits(v)})
+			for _, smp := range all {
+				if smp.t >= mint && smp.t <= maxt {
+					d.samples = append(d.samples, smp)
 				}
-			}
-			if err := it.Err(); err != nil {
-				return fmt.Errorf("series %s: %w", key, err)
 			}
 		}
 		return nil
@@ -439,9 +447,9 @@ func compareSamples(ref, cand []sample) (d sampleDiff) {
 // samples in the range are equal: chunks only one side has (cut differently),
 // chunks with the same bounds but other samples outside the range, and chunks
 // that differ only by ULP-rounded samples.
-func compareChunks(ref, cand map[chunkRef][]byte) (bounds, values, ulp int) {
+func compareChunks(ref, cand map[chunkRef]rawChunk) (bounds, values, ulp int) {
 	type span struct{ minT, maxT int64 }
-	cb := map[span][]byte{}
+	cb := map[span]rawChunk{}
 	for k, data := range cand {
 		cb[span{k.minT, k.maxT}] = data
 	}
@@ -464,21 +472,38 @@ func compareChunks(ref, cand map[chunkRef][]byte) (bounds, values, ulp int) {
 	return
 }
 
-func decodeAll(data []byte) []sample {
-	chk, err := chunkenc.FromData(chunkenc.EncXOR, data)
+func decodeAll(c rawChunk) []sample {
+	out, err := decodeSamples(c.enc, c.data)
 	if err != nil {
 		return nil
 	}
+	return out
+}
+
+// decodeSamples decodes a chunk. A native histogram sample is represented by
+// a fingerprint of its whole content (equal histograms, equal values).
+func decodeSamples(enc chunkenc.Encoding, data []byte) ([]sample, error) {
+	chk, err := chunkenc.FromData(enc, data)
+	if err != nil {
+		return nil, err
+	}
 	var out []sample
 	it := chk.Iterator(nil)
-	for it.Next() == chunkenc.ValFloat {
-		t, v := it.At()
-		out = append(out, sample{t, math.Float64bits(v)})
+	for vt := it.Next(); vt != chunkenc.ValNone; vt = it.Next() {
+		switch vt {
+		case chunkenc.ValFloat:
+			t, v := it.At()
+			out = append(out, sample{t, math.Float64bits(v)})
+		case chunkenc.ValHistogram, chunkenc.ValFloatHistogram:
+			t, fh := it.AtFloatHistogram(nil)
+			out = append(out, sample{t, histogramFingerprint(fh)})
+		}
 	}
-	if it.Err() != nil {
-		return nil
-	}
-	return out
+	return out, it.Err()
+}
+
+func histogramFingerprint(fh *histogram.FloatHistogram) uint64 {
+	return xxhash.Sum64String(fmt.Sprintf("%d|%x|%x|%v|%s", fh.Schema, math.Float64bits(fh.ZeroThreshold), math.Float64bits(fh.Sum), fh.CustomValues, fh.String()))
 }
 
 // compareStrings compares label names or values: the bridge must return every

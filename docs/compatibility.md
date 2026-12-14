@@ -76,8 +76,9 @@ them and only gets raw samples from the bridge.
 VictoriaMetrics doesn't store Prometheus native histograms
 ([VictoriaMetrics#3733](https://github.com/VictoriaMetrics/VictoriaMetrics/issues/3733)). When it
 scrapes, it stores the classic `_bucket` series. Native histograms received via remote write are
-converted to VictoriaMetrics' `vmrange` buckets, which PromQL can't use. Only classic histograms are
-supported: dashboards and rules written for native histograms need the classic form.
+converted to VictoriaMetrics' `vmrange` buckets, which PromQL can't use. With
+`--native-histograms`, the bridge rebuilds those as native histograms; see
+[Native histograms](native-histograms.md), including what can't be restored.
 
 ### Exemplars
 

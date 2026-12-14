@@ -41,6 +41,7 @@ import (
 	"github.com/thanos-io/objstore"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/blockbuilder"
+	"github.com/Droppers/vm-thanos-bridge/pkg/nativehist"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
 )
 
@@ -62,6 +63,10 @@ type Options struct {
 	ScanBucket       bool     // scan bucket metas on start to avoid overlapping uploads
 	// CoalesceSamples: see blockbuilder.Options.
 	CoalesceSamples int
+	// NativeHistograms and HistogramMetrics: see blockbuilder.Options. The
+	// StoreAPI must convert the same layouts.
+	NativeHistograms nativehist.Layouts
+	HistogramMetrics *nativehist.Metrics
 	// ExportFormat for window exports (default native). If a native export
 	// can't be decoded, the window is built again with JSON, and JSON is used
 	// from then on.
@@ -986,10 +991,15 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		format := s.exportFormat()
 		build := func(format vm.ExportFormat) (*blockbuilder.Stats, error) {
 			return blockbuilder.Build(ctx, logger, blockbuilder.Options{
-				Dir:             s.opts.Dir,
-				RunBufferBytes:  s.opts.RunBufferBytes,
-				ExternalLabels:  s.opts.ExternalLabels,
-				CoalesceSamples: s.opts.CoalesceSamples,
+				Dir:              s.opts.Dir,
+				RunBufferBytes:   s.opts.RunBufferBytes,
+				ExternalLabels:   s.opts.ExternalLabels,
+				CoalesceSamples:  s.opts.CoalesceSamples,
+				NativeHistograms: s.opts.NativeHistograms,
+				HistogramMetrics: s.opts.HistogramMetrics,
+				HistogramBases: func(ctx context.Context, mint, maxt int64) (map[string]struct{}, error) {
+					return nativehist.FetchBases(ctx, s.vm, s.opts.NativeHistograms, mint, maxt)
+				},
 			}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
 				return s.vm.ExportWindow(ctx, mint, maxt-1, format, fn)
 			})
@@ -1015,7 +1025,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		}
 		s.phase.WithLabelValues("ingest").Observe(st.IngestDuration.Seconds())
 		s.phase.WithLabelValues("write").Observe(st.WriteDuration.Seconds())
-		logger.Info("built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples,
+		logger.Info("built block", "ulid", st.ULID, "series", st.Series, "samples", st.Samples, "native_histograms", st.HistogramSeries,
 			"export_format", format, "fragments_coalesced", st.Coalesced, "fragments_merged", st.FragmentedSeries, "ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 		s.mu.Lock()
 		a.block = st

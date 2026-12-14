@@ -9,6 +9,21 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+### Added
+
+- `--native-histograms` (`run` and `build-block`): serve and ship VictoriaMetrics' `vmrange`
+  histograms as Prometheus native histograms, next to the `vmrange` series. Prometheus and
+  OpenTelemetry native histograms get their original schema back; histograms of the
+  VictoriaMetrics/metrics library become native histograms with custom buckets. Off by default. See
+  [Native histograms](docs/native-histograms.md).
+- `vmbridge_native_histogram_series_total` and `vmbridge_native_histogram_samples_total`.
+- `test/e2e-native-histograms.sh` (`make e2e-histograms`) and `hack/histgen`.
+
+### Changed
+
+- Block `meta.json` files report `numHistogramSamples` and count only float samples in
+  `numFloatSamples`.
+
 ## [0.1.0] - 2026-12-12
 
 Initial release.

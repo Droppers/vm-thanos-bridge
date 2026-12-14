@@ -66,8 +66,11 @@ running the bridge.
 The bridge replaces the Thanos sidecar. It doesn’t make VictoriaMetrics
 behave exactly like Prometheus.
 
-- **Native histograms and exemplars aren’t supported.** Dashboards and rules
-  written for native histograms need to use classic histograms instead.
+- **Native histograms are rebuilt, not stored.** VictoriaMetrics stores them
+  as `vmrange` buckets. With `--native-histograms`, the bridge serves and
+  ships them as native histograms again, with a few
+  [limitations](docs/native-histograms.md#limitations). Exemplars aren’t
+  supported.
 - **Rules can give different results.** When `vmalert` queries
   VictoriaMetrics, it uses MetricsQL. `rate()` and `increase()` can differ
   from PromQL, especially for sparse counters or short windows. If your

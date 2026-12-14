@@ -26,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
 )
@@ -477,9 +478,16 @@ func MergeChunks(chks []xorchunk.Chunk) ([]xorchunk.Chunk, error) {
 }
 
 // MergeChunksWindow is MergeChunks with chunks cut per window of windowMs.
+// Only XOR chunks can be merged: native histogram series are built whole, so
+// a fragment of one means two records claimed the same labels.
 func MergeChunksWindow(chks []xorchunk.Chunk, windowMs int64) ([]xorchunk.Chunk, error) {
 	var ts []int64
 	var vs []float64
+	for _, c := range chks {
+		if c.Encoding() != chunkenc.EncXOR {
+			return nil, fmt.Errorf("cannot merge fragments of a series with %s chunks", c.Encoding())
+		}
+	}
 	for _, c := range chks {
 		var err error
 		if ts, vs, err = xorchunk.Decode(c.Data, ts, vs); err != nil {
@@ -559,7 +567,7 @@ func writeFile(path string, fn func(*bufio.Writer) error) error {
 //
 //	uvarint seq
 //	uvarint numLabels, then per label: uvarint len, name, uvarint len, value
-//	uvarint numChunks, then per chunk: varint mint, uvarint (maxt-mint), uvarint len, data
+//	uvarint numChunks, then per chunk: varint mint, uvarint (maxt-mint), byte encoding, uvarint len, data
 func encodeRecord(buf []byte, r Record) []byte {
 	buf = binary.AppendUvarint(buf, r.seq)
 	buf = binary.AppendUvarint(buf, uint64(r.Labels.Len()))
@@ -573,6 +581,7 @@ func encodeRecord(buf []byte, r Record) []byte {
 	for _, c := range r.Chunks {
 		buf = binary.AppendVarint(buf, c.MinTime)
 		buf = binary.AppendUvarint(buf, uint64(c.MaxTime-c.MinTime))
+		buf = append(buf, byte(c.Enc))
 		buf = binary.AppendUvarint(buf, uint64(len(c.Data)))
 		buf = append(buf, c.Data...)
 	}
@@ -657,6 +666,10 @@ func (rr *runReader) next() error {
 		if err != nil {
 			return err
 		}
+		enc, err := rr.r.ReadByte()
+		if err != nil {
+			return err
+		}
 		l, err := binary.ReadUvarint(rr.r)
 		if err != nil {
 			return err
@@ -665,7 +678,7 @@ func (rr *runReader) next() error {
 		if _, err := io.ReadFull(rr.r, data); err != nil {
 			return err
 		}
-		chks[i] = xorchunk.Chunk{MinTime: mint, MaxTime: mint + int64(d), Data: data}
+		chks[i] = xorchunk.Chunk{MinTime: mint, MaxTime: mint + int64(d), Data: data, Enc: chunkenc.Encoding(enc)}
 	}
 	rr.cur = Record{Labels: lset, Chunks: chks, seq: seq}
 	return nil

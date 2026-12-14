@@ -58,6 +58,15 @@ The `result` label of `vmbridge_shipper_windows_total`:
 | `vmbridge_store_merged_fragments_total` | counter | Series fragments from `reduce_mem_usage` exports that were merged |
 | `vmbridge_store_native_export_fallbacks_total` | counter | `Series()` switched to the JSON export because the native export couldn't be decoded |
 
+### Native histograms
+
+Only with `--native-histograms`. `path` is `store` (StoreAPI answers) or `shipper` (blocks).
+
+| Metric | Type | Description |
+|---|---|---|
+| `vmbridge_native_histogram_series_total{path,result}` | counter | Histograms rebuilt from `vmrange` buckets, counted per block window. `result` is `converted`, `skipped` (no buckets, or mixed or unsupported layouts), or `collision` (a plain series already has the histogram's name and labels) |
+| `vmbridge_native_histogram_samples_total{path,result}` | counter | Histogram samples. `skipped` samples were incomplete or inconsistent, for example without a `_count` or with buckets that don't add up |
+
 ### Other
 
 | Metric | Type | Description |

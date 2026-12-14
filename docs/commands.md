@@ -75,6 +75,7 @@ before enabling shipping, and to profile builds.
 | `--keep` | `true` | Keep the local block after uploading it |
 | `--format` | `native` | Export format: `native` or `json` |
 | `--coalesce-samples` | `0` | Sample budget for joining a series' fragments (`0` = default; negative = off) |
+| `--native-histograms` | `none` | Also write `vmrange` histograms as [native histograms](native-histograms.md): `exponential`, `victoriametrics`, `all`, or `none`. Use the same value as the bridges |
 | `--run-buffer-mb` | `64` | Build memory, in MiB, before a sorted run is spilled |
 | `--cpu-profile` | | Write a CPU profile of the build to this file |
 | `--heap-profile` | | Write a heap profile at peak heap usage to this file |

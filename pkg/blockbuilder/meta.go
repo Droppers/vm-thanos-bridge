@@ -47,10 +47,11 @@ type Meta struct {
 }
 
 type MetaStats struct {
-	NumSamples      uint64 `json:"numSamples,omitempty"`
-	NumFloatSamples uint64 `json:"numFloatSamples,omitempty"`
-	NumSeries       uint64 `json:"numSeries,omitempty"`
-	NumChunks       uint64 `json:"numChunks,omitempty"`
+	NumSamples          uint64 `json:"numSamples,omitempty"`
+	NumFloatSamples     uint64 `json:"numFloatSamples,omitempty"`
+	NumHistogramSamples uint64 `json:"numHistogramSamples,omitempty"`
+	NumSeries           uint64 `json:"numSeries,omitempty"`
+	NumChunks           uint64 `json:"numChunks,omitempty"`
 }
 
 type MetaCompaction struct {

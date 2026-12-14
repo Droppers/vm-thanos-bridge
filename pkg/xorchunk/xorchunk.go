@@ -13,10 +13,20 @@ import (
 // MaxSamplesPerChunk matches Prometheus' head chunk target size.
 const MaxSamplesPerChunk = 120
 
-// Chunk is an encoded XOR chunk with its time range (inclusive).
+// Chunk is an encoded chunk with its time range (inclusive). Enc is the zero
+// value (chunkenc.EncNone) for XOR chunks; native histogram chunks set it.
 type Chunk struct {
 	MinTime, MaxTime int64
 	Data             []byte
+	Enc              chunkenc.Encoding
+}
+
+// Encoding returns the chunk's encoding (XOR unless set).
+func (c Chunk) Encoding() chunkenc.Encoding {
+	if c.Enc == chunkenc.EncNone {
+		return chunkenc.EncXOR
+	}
+	return c.Enc
 }
 
 // Resolve picks the value kept when a series has two samples with the same

@@ -25,10 +25,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/tsdb/chunkenc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/extsort"
+	"github.com/Droppers/vm-thanos-bridge/pkg/nativehist"
 	"github.com/Droppers/vm-thanos-bridge/pkg/shard"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb"
 	"github.com/Droppers/vm-thanos-bridge/pkg/thanospb/labelpb"
@@ -84,6 +86,12 @@ type Options struct {
 	// call. By default only broad selectors (no exact __name__) use it: it keeps
 	// VM's memory flat, but live data then arrives in ~6x more fragments.
 	ExportReduceMem bool
+	// NativeHistograms are the vmrange histogram layouts also served as
+	// native histograms (see package nativehist); 0 disables it. The shipper
+	// must convert the same layouts, or hand-offs would differ.
+	NativeHistograms nativehist.Layouts
+	// HistogramMetrics counts the conversions (may be nil).
+	HistogramMetrics *nativehist.Metrics
 }
 
 // DefaultStoreCoalesceSamples is the default of Options.CoalesceSamples.
@@ -112,9 +120,15 @@ type Store struct {
 	nativeFailed    atomic.Bool // a native export could not be decoded; JSON is used since
 	nativeFallbacks prometheus.Counter
 
+	histograms *nativehist.Catalog // nil unless NativeHistograms
+
 	gmu    sync.Mutex
 	groups map[exportKey]*exportGroup
 }
+
+// histogramCatalogTTL is how long the list of vmrange histograms is cached: a
+// new histogram becomes available as a native histogram within this time.
+const histogramCatalogTTL = time.Minute
 
 var reqSeq atomic.Uint64
 
@@ -134,7 +148,12 @@ func New(c *vm.Client, opts Options, logger *slog.Logger, reg prometheus.Registe
 	}
 	_ = os.RemoveAll(opts.TmpDir) // leftovers of requests interrupted by a restart
 	f := promauto.With(reg)
+	var hc *nativehist.Catalog
+	if opts.NativeHistograms != 0 {
+		hc = nativehist.NewCatalog(c, opts.NativeHistograms, histogramCatalogTTL)
+	}
 	return &Store{
+		histograms:  hc,
 		vm:          c,
 		opts:        opts,
 		logger:      logger,
@@ -336,11 +355,11 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	if si.GetTotalShards() > 1 {
 		k.shard = shard.New(si.GetBy(), si.GetLabels(), si.GetTotalShards(), si.GetShardIndex())
 	}
-	selector := vm.Selector(matchers)
+	q := query{selector: vm.Selector(matchers), matchers: matchers, plan: s.histogramPlan(ctx, matchers)}
 	without := s.dropReplicaLabels(r.GetWithoutReplicaLabels())
-	g, leader := s.join(r, selector, without, k)
+	g, leader := s.join(r, q.key(), without, k)
 	if leader {
-		go s.runGroup(g, r, selector, without, matchers)
+		go s.runGroup(g, r, q, without)
 	}
 	select {
 	case <-g.done:
@@ -395,7 +414,7 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 		aggr := make([]*thanospb.AggrChunk, len(chks))
 		for i, c := range chks {
 			aggr[i] = &thanospb.AggrChunk{MinTime: c.MinTime, MaxTime: c.MaxTime,
-				Raw: &thanospb.Chunk{Type: thanospb.Chunk_XOR, Data: c.Data, Hash: xxhash.Sum64(c.Data)}}
+				Raw: &thanospb.Chunk{Type: chunkType(c), Data: c.Data, Hash: xxhash.Sum64(c.Data)}}
 		}
 		batch = append(batch, &thanospb.Series{Labels: toLabelPB(rec.Labels), Chunks: aggr})
 		sent++
@@ -422,6 +441,16 @@ func (s *Store) Series(r *thanospb.SeriesRequest, srv thanospb.Store_SeriesServe
 	return nil
 }
 
+func chunkType(c xorchunk.Chunk) thanospb.Chunk_Encoding {
+	switch c.Encoding() {
+	case chunkenc.EncHistogram:
+		return thanospb.Chunk_HISTOGRAM
+	case chunkenc.EncFloatHistogram:
+		return thanospb.Chunk_FLOAT_HISTOGRAM
+	}
+	return thanospb.Chunk_XOR
+}
+
 // overlapping returns the chunks that overlap [mint, maxt] (chunks are sorted
 // by time and don't overlap each other).
 func overlapping(chks []xorchunk.Chunk, mint, maxt int64) []xorchunk.Chunk {
@@ -434,6 +463,49 @@ func overlapping(chks []xorchunk.Chunk, mint, maxt int64) []xorchunk.Chunk {
 		j--
 	}
 	return chks[i:j]
+}
+
+// query is what one export fetches: the series of the request's selector,
+// plus the components of the native histograms it selects (plan, nil if none).
+type query struct {
+	selector string
+	matchers []*labels.Matcher
+	plan     *nativehist.Plan
+}
+
+func (q query) selectors() []string {
+	if q.plan != nil && q.plan.Selector != "" {
+		return []string{q.selector, q.plan.Selector}
+	}
+	return []string{q.selector}
+}
+
+func (q query) key() string {
+	if q.plan == nil {
+		return q.selector
+	}
+	return q.selector + "\x00" + q.plan.Key()
+}
+
+// histogramPlan returns how a request reaches the native histograms rebuilt
+// from vmrange buckets, or nil (disabled, or it selects none). Without the
+// list of histograms, the request is answered without them.
+func (s *Store) histogramPlan(ctx context.Context, matchers []*labels.Matcher) *nativehist.Plan {
+	if s.histograms == nil {
+		return nil
+	}
+	mint := int64(0)
+	if s.opts.Retention > 0 {
+		mint = time.Now().Add(-s.opts.Retention).UnixMilli()
+	}
+	bases, err := s.histograms.Bases(ctx, mint)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Warn("listing histograms failed, answering without native histograms", "err", err)
+		}
+		return nil
+	}
+	return nativehist.NewPlan(s.opts.NativeHistograms, bases, matchers)
 }
 
 // exportKey identifies shards that can share one export.
@@ -552,7 +624,7 @@ func (s *Store) join(r *thanospb.SeriesRequest, selector string, without []strin
 	return g, true
 }
 
-func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector string, without []string, matchers []*labels.Matcher) {
+func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, q query, without []string) {
 	defer close(g.done)
 	defer g.cancel()
 	timer := time.NewTimer(s.opts.CoalesceWait)
@@ -593,7 +665,7 @@ func (s *Store) runGroup(g *exportGroup, r *thanospb.SeriesRequest, selector str
 	if !r.GetSkipChunks() {
 		mint, maxt = s.alignToBucketWindows(mint, maxt)
 	}
-	g.err = s.fill(ctx, r, selector, without, matchers, mint, maxt, g.sinks)
+	g.err = s.fill(ctx, r, q, without, mint, maxt, g.sinks)
 }
 
 // alignToBucketWindows extends [mint, maxt] to whole windows where the window at
@@ -624,7 +696,8 @@ func floorTo(t, step int64) int64 {
 }
 
 // fill runs one VictoriaMetrics export and routes each series to its sinks.
-func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector string, without []string, matchers []*labels.Matcher, mint, maxt int64, sinks []*sink) error {
+func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, q query, without []string, mint, maxt int64, sinks []*sink) error {
+	plan := q.plan
 	builder := labels.NewBuilder(labels.EmptyLabels())
 	project := func(l labels.Labels) labels.Labels {
 		builder.Reset(l)
@@ -653,19 +726,64 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 				break
 			}
 		}
-		return unavailable(s.vm.StreamSeriesLabels(ctx, []string{selector}, mint, maxt, vmLimit, func(l labels.Labels) error {
+		if plan != nil {
+			vmLimit = 0 // histograms are added to and derived from VictoriaMetrics' series
+		}
+		return unavailable(s.vm.StreamSeriesLabels(ctx, q.selectors(), mint, maxt, vmLimit, func(l labels.Labels) error {
+			if plan != nil {
+				// Each bucket yields the histogram's labels; the sort merges them.
+				if h, ok := plan.HistogramOf(l); ok {
+					if err := route(extsort.Record{Labels: project(h)}, 0); err != nil {
+						return err
+					}
+				}
+				if !plan.MatchesRequest(l) {
+					return nil
+				}
+			}
 			return route(extsort.Record{Labels: project(l)}, 0)
 		}))
 	}
+	var asm *nativehist.Assembler
+	if plan != nil {
+		dir := filepath.Join(s.opts.TmpDir, fmt.Sprintf("histograms-%d-%d", time.Now().UnixNano(), reqSeq.Add(1)))
+		asm = nativehist.NewAssembler(ctx, plan.Layouts, plan.Bases, dir, s.opts.SortBufferBytes, s.opts.ChunkWindow)
+		defer func() {
+			if err := asm.Close(); err != nil {
+				s.logger.Warn("failed to clean up histogram spill files", "dir", dir, "err", err)
+			}
+		}()
+	}
 	emit := func(l labels.Labels, ts []int64, vs []float64) error {
+		if asm != nil {
+			if err := asm.Offer(l, ts, vs); err != nil {
+				return err
+			}
+			if !plan.MatchesRequest(l) {
+				return ctx.Err() // only exported as a histogram component
+			}
+		}
 		chks := xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, s.opts.ChunkWindow)
 		// Several sorters can receive the same record; they must not append
 		// fragments into shared capacity.
 		return route(extsort.Record{Labels: project(l), Chunks: chks[:len(chks):len(chks)]}, len(ts))
 	}
+	err := s.export(ctx, q, mint, maxt, emit)
+	if err != nil || asm == nil {
+		return err
+	}
+	err = asm.Finish(func(h labels.Labels, chks []xorchunk.Chunk, samples int) error {
+		return route(extsort.Record{Labels: project(h), Chunks: chks}, samples)
+	})
+	s.opts.HistogramMetrics.Observe("store", asm.Stats)
+	return unavailable(err)
+}
+
+// export streams the samples of q in [mint, maxt] into emit.
+func (s *Store) export(ctx context.Context, q query, mint, maxt int64, emit func(labels.Labels, []int64, []float64) error) error {
 	if s.exportFormat() == vm.FormatNative {
 		emitted := false
-		err := s.fillNative(ctx, selector, mint, maxt, func(lbls labels.Labels, ts []int64, vs []float64) error {
+		err := s.fillNative(ctx, q.selectors(), mint, maxt, func(lbls labels.Labels, ts []int64, vs []float64) error {
 			emitted = true
 			return emit(lbls, ts, vs)
 		})
@@ -681,24 +799,24 @@ func (s *Store) fill(ctx context.Context, r *thanospb.SeriesRequest, selector st
 		}
 	}
 	export := s.vm.Export // one line per series (VictoriaMetrics groups them in memory)
-	if s.opts.ExportReduceMem || !hasExactName(matchers) {
+	if s.opts.ExportReduceMem || !hasExactName(q.matchers) || q.plan != nil {
 		export = s.vm.ExportFragments // flat VM memory; fragments are merged by the sorter
 	}
-	return unavailable(export(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
+	return unavailable(export(ctx, q.selectors(), mint, maxt, func(vs *vm.Series) error {
 		return emit(vs.Labels, vs.Timestamps, vs.Values)
 	}))
 }
 
 // fillNative trims the native export's whole storage blocks to [mint, maxt]
 // (inclusive) and joins fragments of a series before encoding.
-func (s *Store) fillNative(ctx context.Context, selector string, mint, maxt int64, emit func(labels.Labels, []int64, []float64) error) error {
+func (s *Store) fillNative(ctx context.Context, selectors []string, mint, maxt int64, emit func(labels.Labels, []int64, []float64) error) error {
 	add := emit
 	var co *extsort.Coalescer
 	if n := cmp.Or(s.opts.CoalesceSamples, DefaultStoreCoalesceSamples); n > 0 {
 		co = extsort.NewCoalescer(n, emit)
 		add = co.Add
 	}
-	err := s.vm.ExportNative(ctx, []string{selector}, mint, maxt, func(vs *vm.Series) error {
+	err := s.vm.ExportNative(ctx, selectors, mint, maxt, func(vs *vm.Series) error {
 		// Decoded fragments are sorted and free of duplicate timestamps.
 		lo, _ := slices.BinarySearch(vs.Timestamps, mint)
 		hi, found := slices.BinarySearch(vs.Timestamps, maxt)
@@ -768,6 +886,19 @@ func (s *Store) LabelNames(ctx context.Context, r *thanospb.LabelNamesRequest) (
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
+	// Selected by name, native histograms aren't among VictoriaMetrics' series:
+	// they have their buckets' labels, without vmrange.
+	if plan := s.histogramPlan(ctx, matchers); plan != nil && plan.NameMatchers {
+		extra, err := s.vm.LabelNames(ctx, []string{plan.BucketSelector}, mint, r.GetEnd(), vmLimit)
+		if err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		for _, n := range extra {
+			if n != nativehist.LabelVMRange {
+				names = append(names, n)
+			}
+		}
+	}
 	if len(names) > 0 {
 		s.opts.ExternalLabels.Range(func(l labels.Label) {
 			names = append(names, l.Name)
@@ -780,6 +911,40 @@ func (s *Store) LabelNames(ctx context.Context, r *thanospb.LabelNamesRequest) (
 		}
 	}
 	return &thanospb.LabelNamesResponse{Names: names}, nil
+}
+
+// histogramLabelValues adds the values the native histograms of plan have.
+func (s *Store) histogramLabelValues(ctx context.Context, plan *nativehist.Plan, r *thanospb.LabelValuesRequest, mint int64, vals []string) ([]string, error) {
+	name := r.GetLabel()
+	switch {
+	case name == labels.MetricName:
+		// Their names: the histograms' buckets' names without _bucket.
+		names, err := s.vm.LabelValues(ctx, name, []string{plan.BucketSelector}, mint, r.GetEnd(), 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range names {
+			if b, ok := strings.CutSuffix(n, "_bucket"); ok {
+				if _, ok := plan.Bases[b]; ok {
+					vals = append(vals, b)
+				}
+			}
+		}
+	case name == nativehist.LabelVMRange || !plan.NameMatchers:
+		return vals, nil // none, or already among the values of their buckets
+	default:
+		extra, err := s.vm.LabelValues(ctx, name, []string{plan.BucketSelector}, mint, r.GetEnd(), int(r.GetLimit()))
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, extra...)
+	}
+	sort.Strings(vals)
+	vals = slices.Compact(vals)
+	if l := int(r.GetLimit()); l > 0 && len(vals) > l {
+		vals = vals[:l]
+	}
+	return vals, nil
 }
 
 // LabelValues implements StoreServer.
@@ -808,6 +973,7 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 	if len(matchers) > 0 {
 		selectors = []string{vm.Selector(matchers)}
 	}
+	plan := s.histogramPlan(ctx, matchers)
 
 	// Values for an external label: the value itself, if any series matches.
 	if v := s.opts.ExternalLabels.Get(r.GetLabel()); v != "" {
@@ -815,6 +981,9 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 			return &thanospb.LabelValuesResponse{Values: []string{v}}, nil
 		}
 		ls, err := s.vm.SeriesLabels(ctx, selectors, mint, r.GetEnd(), 1)
+		if err == nil && len(ls) == 0 && plan != nil {
+			ls, err = s.vm.SeriesLabels(ctx, []string{plan.BucketSelector}, mint, r.GetEnd(), 1)
+		}
 		if err != nil {
 			return nil, unavailable(err)
 		}
@@ -827,6 +996,11 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 	vals, err := s.vm.LabelValues(ctx, r.GetLabel(), selectors, mint, r.GetEnd(), int(r.GetLimit()))
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	if plan != nil {
+		if vals, err = s.histogramLabelValues(ctx, plan, r, mint, vals); err != nil {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
 	}
 	sort.Strings(vals)
 	return &thanospb.LabelValuesResponse{Values: vals}, nil

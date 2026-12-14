@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 
 	"github.com/Droppers/vm-thanos-bridge/pkg/extsort"
+	"github.com/Droppers/vm-thanos-bridge/pkg/nativehist"
 	"github.com/Droppers/vm-thanos-bridge/pkg/vm"
 	"github.com/Droppers/vm-thanos-bridge/pkg/xorchunk"
 )
@@ -53,6 +54,14 @@ type Options struct {
 	// CoalesceSamples is the sample budget for joining a series' fragments
 	// before encoding (0 = DefaultCoalesceSamples, negative = off).
 	CoalesceSamples int
+	// NativeHistograms are the vmrange histogram layouts also written as
+	// native histograms (see package nativehist); 0 disables it.
+	NativeHistograms nativehist.Layouts
+	// HistogramBases lists the histograms with vmrange buckets in [mint, maxt]
+	// (required with NativeHistograms).
+	HistogramBases func(ctx context.Context, mint, maxt int64) (map[string]struct{}, error)
+	// HistogramMetrics counts the conversions (may be nil).
+	HistogramMetrics *nativehist.Metrics
 }
 
 // ExportFunc streams all series of the window into fn.
@@ -69,7 +78,9 @@ type Stats struct {
 	MinTime, MaxTime int64
 	Series           uint64
 	Chunks           uint64
-	Samples          uint64
+	Samples          uint64 // float and histogram samples
+	HistogramSamples uint64
+	HistogramSeries  int // native histograms rebuilt from vmrange buckets
 	Runs             int
 	// FragmentedSeries counts fragments of series (VictoriaMetrics exports
 	// storage blocks) that were merged in the external sort, Coalesced those
@@ -106,7 +117,25 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 	t0 := time.Now()
 	sorter := extsort.NewWithContext(ctx, runDir, opts.RunBufferBytes, true)
 	sorter.ChunkWindow = maxt - mint // chunks are cut exactly like the StoreAPI cuts them for this window
+	var asm *nativehist.Assembler
+	if opts.NativeHistograms != 0 {
+		// Without the list the block would lack native histograms the StoreAPI
+		// served: fail, the window is retried.
+		bases, err := opts.HistogramBases(ctx, mint, maxt-1)
+		if err != nil {
+			return nil, fmt.Errorf("list vmrange histograms: %w", err)
+		}
+		if len(bases) > 0 {
+			asm = nativehist.NewAssembler(ctx, opts.NativeHistograms, bases, filepath.Join(workDir, "histograms"), opts.RunBufferBytes, sorter.ChunkWindow)
+			defer asm.Close()
+		}
+	}
 	add := func(lbls labels.Labels, ts []int64, vs []float64) error {
+		if asm != nil {
+			if err := asm.Offer(lbls, ts, vs); err != nil {
+				return err
+			}
+		}
 		return sorter.Add(extsort.Record{Labels: lbls, Chunks: xorchunk.EncodeWindows(nil, ts, vs, xorchunk.MaxSamplesPerChunk, sorter.ChunkWindow)})
 	}
 	var co *extsort.Coalescer
@@ -130,6 +159,16 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 	if err != nil {
 		return nil, fmt.Errorf("export window: %w", err)
 	}
+	if asm != nil {
+		err := asm.Finish(func(h labels.Labels, chks []xorchunk.Chunk, _ int) error {
+			st.HistogramSeries++
+			return sorter.Add(extsort.Record{Labels: h, Chunks: chks})
+		})
+		opts.HistogramMetrics.Observe("shipper", asm.Stats)
+		if err != nil {
+			return nil, fmt.Errorf("build native histograms: %w", err)
+		}
+	}
 	st.IngestDuration = time.Since(t0)
 	if sorter.Records == 0 {
 		return st, ErrEmpty
@@ -145,11 +184,12 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 	st.FragmentedSeries = sorter.Fragments
 
 	meta := &Meta{
-		ULID:       id,
-		MinTime:    mint,
-		MaxTime:    maxt,
-		Version:    1,
-		Stats:      MetaStats{NumSeries: st.Series, NumChunks: st.Chunks, NumSamples: st.Samples, NumFloatSamples: st.Samples},
+		ULID:    id,
+		MinTime: mint,
+		MaxTime: maxt,
+		Version: 1,
+		Stats: MetaStats{NumSeries: st.Series, NumChunks: st.Chunks, NumSamples: st.Samples,
+			NumFloatSamples: st.Samples - st.HistogramSamples, NumHistogramSamples: st.HistogramSamples},
 		Compaction: MetaCompaction{Level: 1, Sources: []ulid.ULID{id}},
 	}
 	meta.Thanos.Version = 1
@@ -165,7 +205,7 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 	st.Dir = final
 	st.WriteDuration = time.Since(t1)
 	logger.Info("built block", "ulid", id, "mint", time.UnixMilli(mint).UTC(), "maxt", time.UnixMilli(maxt).UTC(),
-		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "runs", st.Runs, "fragmented", st.FragmentedSeries, "coalesced", st.Coalesced,
+		"series", st.Series, "chunks", st.Chunks, "samples", st.Samples, "native_histograms", st.HistogramSeries, "runs", st.Runs, "fragmented", st.FragmentedSeries, "coalesced", st.Coalesced,
 		"ingest", st.IngestDuration.Round(time.Millisecond), "write", st.WriteDuration.Round(time.Millisecond))
 	return st, nil
 }
@@ -212,12 +252,15 @@ func writeBlock(ctx context.Context, dir string, sorter *extsort.Sorter, st *Sta
 		}
 		metas = metas[:0]
 		for _, c := range rec.Chunks {
-			ch, err := chunkenc.FromData(chunkenc.EncXOR, c.Data)
+			ch, err := chunkenc.FromData(c.Encoding(), c.Data)
 			if err != nil {
 				return err
 			}
 			metas = append(metas, chunks.Meta{Chunk: ch, MinTime: c.MinTime, MaxTime: c.MaxTime})
 			st.Samples += uint64(ch.NumSamples())
+			if c.Encoding() != chunkenc.EncXOR {
+				st.HistogramSamples += uint64(ch.NumSamples())
+			}
 		}
 		if err := chunkw.WriteChunks(metas...); err != nil {
 			return fmt.Errorf("write chunks: %w", err)

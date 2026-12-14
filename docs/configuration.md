@@ -132,6 +132,15 @@ uses plain exports for selectors with an exact metric name, which return fewer f
 `reduce_mem_usage` exports for broad selectors. `--store.export-reduce-mem` uses `reduce_mem_usage`
 for every call: VictoriaMetrics' memory stays flat, but live series take about six times more data.
 
+## Native histograms
+
+| Flag | Default | Description |
+|---|---|---|
+| `--native-histograms` | `none` | Also serve and ship `vmrange` histograms as native histograms: `exponential`, `victoriametrics`, `all`, or `none` |
+
+See [Native histograms](native-histograms.md). Use the same value on every bridge of a replica
+group and on `build-block`.
+
 ## Building and shipping blocks
 
 | Flag | Default | Description |

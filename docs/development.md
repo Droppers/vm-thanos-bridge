@@ -7,11 +7,12 @@ smoke test additionally needs `thanos`, `curl`, `jq`, and Python 3 on your `PATH
 
 | Target | Description |
 |---|---|
-| `make build` | Builds `bin/vm-thanos-bridge` and `bin/loadgen`, a synthetic data generator |
+| `make build` | Builds `bin/vm-thanos-bridge`, plus `bin/loadgen` and `bin/histgen`, synthetic data generators |
 | `make test` | Runs the Go tests |
 | `make bench` | Benchmarks chunk encoding, native export decoding, and block building |
 | `make smoke` | Checks live queries and shipped blocks against a real VictoriaMetrics and Thanos |
 | `make e2e` | Ships synthetic data and checks that Thanos can compact, downsample, and verify the blocks |
+| `make e2e-histograms` | Checks native histograms rebuilt from `vmrange` buckets against a reference Prometheus, through compaction and downsampling (needs local VictoriaMetrics, Thanos, and Prometheus binaries) |
 | `make shardcheck` | Compares the bridge's sharding hash with Thanos' implementation on random inputs |
 | `make proto` | Regenerates `pkg/thanospb` from the `.proto` files of the Thanos version pinned in `hack/gen-thanospb.sh`, with the generator versions pinned in the Makefile |
 | `make proto-check` | Runs `make proto` and fails if the result differs from the committed code |
@@ -48,6 +49,10 @@ shipping. It also runs the live tests. Options:
 (default 20,000) into VictoriaMetrics, builds and uploads them as 2-hour blocks, and runs a one-shot
 Thanos v0.42.5 compactor that halts on any error: compaction to 8-hour and 48-hour blocks, and 5-minute
 downsampling. It then verifies the bucket and checks that every sample arrived.
+
+**The native histogram test** (`make e2e-histograms`) is described in
+[Native histograms](native-histograms.md#verification). It runs local binaries, set with `VM_BIN`,
+`THANOS_BIN`, and `PROMETHEUS_BIN`, and isn't part of CI yet.
 
 ## CI
 

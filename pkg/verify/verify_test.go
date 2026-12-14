@@ -546,7 +546,7 @@ func TestCompareLimited(t *testing.T) {
 		s := &seriesSet{series: map[string]*decodedSeries{}}
 		for _, k := range keys {
 			s.order = append(s.order, k)
-			s.series[k] = &decodedSeries{samples: []sample{{1, math.Float64bits(1)}, {2, math.Float64bits(2)}}, chunks: map[chunkRef][]byte{}}
+			s.series[k] = &decodedSeries{samples: []sample{{1, math.Float64bits(1)}, {2, math.Float64bits(2)}}, chunks: map[chunkRef]rawChunk{}}
 		}
 		return s
 	}

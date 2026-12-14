@@ -37,6 +37,7 @@ import (
 
 	"github.com/Droppers/vm-thanos-bridge/internal/logging"
 	"github.com/Droppers/vm-thanos-bridge/pkg/blockbuilder"
+	"github.com/Droppers/vm-thanos-bridge/pkg/nativehist"
 	"github.com/Droppers/vm-thanos-bridge/pkg/promconfig"
 	"github.com/Droppers/vm-thanos-bridge/pkg/shipper"
 	"github.com/Droppers/vm-thanos-bridge/pkg/sidecarapi"
@@ -184,6 +185,7 @@ func cmdRun(args []string) error {
 		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")
 		targetsURL     = fs.String("targets.url", "", "URL serving /api/v1/targets for the Thanos Targets API (default --vm.url, or disabled if that is vmselect; \"none\" disables it), e.g. vmagent")
 		metadataURL    = fs.String("metadata.url", "", "URL serving /api/v1/metadata for the Thanos Metadata API (default --vm.url; \"none\" disables it)")
+		nativeHist     = fs.String("native-histograms", "none", "also serve and ship VictoriaMetrics' vmrange histograms as native histograms: exponential (Prometheus/OpenTelemetry native histograms, rebuilt with their schema), victoriametrics (VictoriaMetrics' own histograms, as native histograms with custom buckets), all, or none; the vmrange series stay as they are")
 	)
 	var replicaLabels multiFlag
 	fs.Var(&extLabels, "label", "external label name=value (repeatable), e.g. prometheus_replica=$(POD_NAME)")
@@ -201,10 +203,19 @@ func cmdRun(args []string) error {
 	if ext.IsEmpty() {
 		return errors.New("at least one --label is required (Thanos needs external labels)")
 	}
+	layouts, err := nativehist.ParseLayouts(*nativeHist)
+	if err != nil {
+		return fmt.Errorf("--native-histograms: %w", err)
+	}
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	registerBuildInfo(reg)
+	var histMetrics *nativehist.Metrics
+	if layouts != 0 {
+		histMetrics = nativehist.NewMetrics(reg)
+		logger.Info("serving vmrange histograms as native histograms", "layouts", layouts.String())
+	}
 
 	vmc, err := vm.New(*vmURL, *vmTimeout)
 	if err != nil {
@@ -220,7 +231,7 @@ func cmdRun(args []string) error {
 	}
 	storeOpts := store.Options{ExportFormat: storeExportFormat, ExternalLabels: ext, ReplicaLabels: replicaLabels, Retention: *retention, Window: *storeWindow, MaxSamplesPerRequest: *maxSamples,
 		TmpDir: *storeTmpDir, SortBufferBytes: *sortBufferMB << 20, ExportReduceMem: *exportReduce, MaxConcurrentSeries: *maxConcurrent,
-		CoalesceWait: *coalesceWait}
+		CoalesceWait: *coalesceWait, NativeHistograms: layouts, HistogramMetrics: histMetrics}
 
 	// Shipper (created first: the store's MinTime depends on what is shipped).
 	bkt, err := loadBucket(logger.With("component", "objstore"), *objFile, *objInline)
@@ -259,6 +270,8 @@ func cmdRun(args []string) error {
 			ScanBucket:       *scanBucket,
 			ExportFormat:     format,
 			CoalesceSamples:  *coalesce,
+			NativeHistograms: layouts,
+			HistogramMetrics: histMetrics,
 
 			ShutdownUploadTimeout: *shutdownUpload,
 		}, reg)
@@ -478,6 +491,7 @@ func cmdBuildBlock(args []string) error {
 	cpuProfile := fs.String("cpu-profile", "", "write a CPU profile of the build (export, encoding, writing, upload) to this file")
 	format := fs.String("format", "native", "export format: native or json")
 	coalesce := fs.Int("coalesce-samples", 0, "sample budget for joining a series' fragments before encoding (0 = default, negative = off)")
+	nativeHist := fs.String("native-histograms", "none", "also write vmrange histograms as native histograms: exponential, victoriametrics, all or none (use the same as the running bridges)")
 	fs.Var(&extLabels, "label", "external label name=value (repeatable)")
 	_ = fs.Parse(args)
 	if *cpuProfile != "" {
@@ -542,8 +556,15 @@ func cmdBuildBlock(args []string) error {
 	if err != nil {
 		return err
 	}
+	layouts, err := nativehist.ParseLayouts(*nativeHist)
+	if err != nil {
+		return fmt.Errorf("--native-histograms: %w", err)
+	}
 	start := time.Now()
-	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext, CoalesceSamples: *coalesce}, mint, maxt,
+	st, err := blockbuilder.Build(ctx, logger, blockbuilder.Options{Dir: *dir, RunBufferBytes: *runBufferMB << 20, ExternalLabels: ext, CoalesceSamples: *coalesce,
+		NativeHistograms: layouts, HistogramBases: func(ctx context.Context, mint, maxt int64) (map[string]struct{}, error) {
+			return nativehist.FetchBases(ctx, vmc, layouts, mint, maxt)
+		}}, mint, maxt,
 		func(ctx context.Context, fn func(*vm.Series) error) error {
 			return vmc.ExportWindow(ctx, mint, maxt-1, exportFormat, fn)
 		})
@@ -575,6 +596,7 @@ func cmdBuildBlock(args []string) error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]any{
 		"ulid": st.ULID.String(), "dir": st.Dir, "series": st.Series, "chunks": st.Chunks, "samples": st.Samples,
+		"histogram_series": st.HistogramSeries, "histogram_samples": st.HistogramSamples,
 		"runs": st.Runs, "fragmented": st.FragmentedSeries, "coalesced": st.Coalesced,
 		"ingest_seconds": st.IngestDuration.Seconds(), "write_seconds": st.WriteDuration.Seconds(), "total_seconds": time.Since(start).Seconds(),
 		"peak_heap_inuse_mib": peakHeap >> 20, "max_rss_mib": maxRSS >> 20,
