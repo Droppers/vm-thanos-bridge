@@ -25,10 +25,10 @@ relabeling, as that Prometheus would, and your `ServiceMonitor`, `PodMonitor`, `
 |---|---|---|
 | `--in` | `/etc/prometheus/config/prometheus.yaml.gz` | The operator-generated Prometheus configuration, gzipped or plain |
 | `--out` | `/etc/vmagent/config_out/scrape.yaml` | Where to write the scrape configuration |
-| `--env` | | `NAME=VALUE` substituted for `$(NAME)` in the input. Repeatable. Placeholders without a value are left as they are |
+| `--env` | | `NAME=VALUE` substituted for `$(NAME)` in the input. Repeatable. `$(SHARD)` defaults to `0`; other placeholders without a value are left as they are |
 | `--interval` | `30s` | How often to check the input for changes |
 | `--once` | `false` | Write the configuration once and exit, for an init container |
-| `--log.level` | `info` | `debug`, `info`, or `warn` |
+| `--log.level` | `info` | `debug`, `info`, `warn`, or `error` |
 
 The operator stores the configuration in the Secret `prometheus-<name>` (key `prometheus.yaml.gz`),
 in the namespace of the `Prometheus` resource. Mount it into the pod, and run `promconfig-sync` twice:
@@ -46,8 +46,9 @@ What it changes:
 - **Sections VictoriaMetrics doesn't use are removed:** `rule_files`, `alerting`, `remote_write`,
   `remote_read`, `storage`, `tracing`, `otlp`, and `runtime`.
 - **External labels are removed.** VictoriaMetrics would attach them to every series it stores; with
-  the bridge, they're added by the bridge, like the Thanos sidecar does. The other global settings
-  that don't affect scraping are removed too.
+  the bridge, they're added by the bridge, like the Thanos sidecar does. `evaluation_interval`,
+  `rule_query_offset`, and `query_log_file` are removed too. Only `scrape_interval` and
+  `scrape_timeout` stay global; other global settings are removed and logged as warnings.
 - **Global scrape limits are copied into each job,** because VictoriaMetrics only supports them per
   job: `sample_limit`, `label_limit`, and `body_size_limit` (as `max_scrape_size`).
 - **Per-job settings VictoriaMetrics doesn't support are removed and logged as warnings,** for
@@ -187,7 +188,7 @@ Store Gateway.
 | Flag | Default | Description |
 |---|---|---|
 | `--http.address` | `:10902` | Metrics, `/mismatches`, `/queries`, and `/-/healthy` |
-| `--log.level` | `info` | `debug`, `info`, or `warn` |
+| `--log.level` | `info` | `debug`, `info`, `warn`, or `error` |
 
 ## version
 

@@ -55,7 +55,7 @@ The `result` label of `vmbridge_shipper_windows_total`:
 | `vmbridge_store_exports_total` | counter | VictoriaMetrics exports (or series lookups) run for `Series()` calls |
 | `vmbridge_store_coalesced_requests_total` | counter | `Series()` calls served by the export of a sibling shard request |
 | `vmbridge_store_sort_spill_runs_total` | counter | Sorted runs that `Series()` calls spilled to disk |
-| `vmbridge_store_merged_fragments_total` | counter | Series fragments from `reduce_mem_usage` exports that were merged |
+| `vmbridge_store_merged_fragments_total` | counter | Series fragments that `Series()` calls merged while sorting |
 | `vmbridge_store_native_export_fallbacks_total` | counter | `Series()` switched to the JSON export because the native export couldn't be decoded |
 
 ### Other

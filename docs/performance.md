@@ -49,7 +49,7 @@ re-encodes every sample it reads, and VictoriaMetrics reads them from disk. To k
 
 **Bridge.** Samples take a bounded amount of memory during a build:
 
-- joining a series' fragments holds up to `--shipper.coalesce-samples` samples (about 64 MiB), and
+- joining a series' fragments holds up to `--shipper.coalesce-samples` samples (2Mi, 32 MiB, by default), and
 - the sort buffers `--shipper.run-buffer-mb` (64 MiB) before spilling a run to disk.
 
 What grows with the instance is the index: its symbols and postings grow with label cardinality,
@@ -58,8 +58,7 @@ output file, which is reclaimable page cache.
 
 **VictoriaMetrics.** A plain `/api/v1/export` of a whole window makes VictoriaMetrics group all
 series in memory. Window exports therefore stream storage blocks, either with the native export or,
-as the fallback, with `reduce_mem_usage` JSON exports. On large instances they're also split by
-metric name.
+as the fallback, with `reduce_mem_usage` JSON exports, in one request per window.
 
 ### Measurements
 
@@ -72,9 +71,11 @@ window, on 4-core cloud VMs shared with other workloads, each build:
 - raised vmsingle's CPU from about 0.6 cores to 1.2 to 1.4 cores while it exported.
 
 With synthetic, Kubernetes-like data (`cmd/loadgen`), imported one 2-hour window at a time, and
-`build-block` with the shipper's automatic export split, `GOMEMLIMIT=400MiB`, and vmsingle v1.157.0
-on the same machine (Apple M1 Pro, 10 cores, 32 GB). Each value is from a single run, after
-VictoriaMetrics had already exported one window since it started. JSON is the fallback format:
+`build-block` with `GOMEMLIMIT=400MiB`, and vmsingle v1.157.0 on the same machine (Apple M1 Pro, 10
+cores, 32 GB). These numbers are from v0.1.0, which split each window export into requests of about a
+million series (the *Export requests* column); since 0.1.1, a window is exported in one request. Each
+value is from a single run, after VictoriaMetrics had already exported one window since it started.
+JSON is the fallback format:
 
 | Series | Samples per 2h window | Export requests | Build time (native / JSON) | Bridge CPU (native / JSON) | Bridge heap peak | Bridge max RSS | VictoriaMetrics CPU (native / JSON) | vmsingle peak RSS (native / JSON) |
 |---|---|---|---|---|---|---|---|---|

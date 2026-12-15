@@ -1,7 +1,7 @@
 # Development
 
-You need the Go version in [`go.mod`](../go.mod). The smoke and end-to-end tests also need Docker; the
-smoke test additionally needs `thanos`, `curl`, `jq`, and Python 3 on your `PATH`.
+You need the Go version in [`go.mod`](../go.mod). The smoke and end-to-end tests also need Docker,
+`curl`, and Python 3; the smoke test additionally needs `thanos` and `jq` on your `PATH`.
 
 ## Make targets
 
@@ -26,14 +26,16 @@ smoke test additionally needs `thanos`, `curl`, `jq`, and Python 3 on your `PATH
 encoder, the block builder, the store, and the shipper. The shipper's failure-injection tests check
 the [shipping guarantees](how-it-works.md#shipping-guarantees).
 
-**Live tests** compare the native and JSON exports against a real VictoriaMetrics. They're skipped
-unless these variables are set:
+**Live tests** compare the native and JSON exports against a real VictoriaMetrics, and check a
+staleness marker at a hand-off boundary. They're skipped unless these variables are set:
 
 | Variable | Description |
 |---|---|
 | `VMBRIDGE_TEST_VM_URL` | VictoriaMetrics URL, as for `--vm.url` |
 | `VMBRIDGE_TEST_IMPORT_URL` | `/api/v1/import` of single-node, or of `vminsert` |
 | `VMBRIDGE_TEST_FLUSH_URL` | Optional: single-node `/internal/force_flush` |
+| `VMBRIDGE_TEST_WRITE_URL` | Hand-off test: Prometheus remote write (`/api/v1/write`) of single-node, or of `vminsert` |
+| `VMBRIDGE_TEST_HANDOFF_START` | Hand-off test: start of the 2-hour window holding the smoke test's data, in Unix milliseconds |
 
 **The smoke test** (`make smoke`) starts VictoriaMetrics in Docker, runs the bridge and Thanos, and
 checks that the same samples come back through the live bridge and through Store Gateway after
@@ -46,8 +48,9 @@ shipping. It also runs the live tests. Options:
 
 **The end-to-end test** (`make e2e`) imports `DAYS` days (default 3) of `SERIES` synthetic series
 (default 20,000) into VictoriaMetrics, builds and uploads them as 2-hour blocks, and runs a one-shot
-Thanos v0.42.5 compactor that halts on any error: compaction to 8-hour and 48-hour blocks, and 5-minute
-downsampling. It then verifies the bucket and checks that every sample arrived.
+Thanos v0.42.5 compactor that halts on any error. It then verifies the bucket and checks that every
+sample arrived. With `DAYS=4` or more (CI uses 4), the data spans a full 48-hour compaction range, and
+the test also checks that it was compacted and downsampled to 5 minutes.
 
 ## CI
 
@@ -55,7 +58,8 @@ downsampling. It then verifies the bucket and checks that every sample arrived.
 
 - `go vet` and the race-enabled tests,
 - `make proto-check`, so the generated protobuf code always matches its sources and generators,
-- the smoke test against single-node (plaintext gRPC) and cluster (mutual TLS), and
+- the smoke test against single-node (plaintext gRPC) and cluster (mutual TLS),
+- `helm lint` and `helm template` for the Helm examples, and
 - the native export check against older VictoriaMetrics releases.
 
 To run the longer compaction and downsampling test on GitHub, run the CI workflow manually with
@@ -91,4 +95,4 @@ as its notes.
 | `internal/logging` | The `log/slog` logger (logfmt), and an adapter for libraries that take a go-kit logger |
 | `internal/nativetest` | A native export encoder for tests |
 | `test/` | The smoke and end-to-end scripts |
-| `hack/` | Code generation and the sharding cross-check |
+| `hack/` | Code generation, the sharding cross-check, test certificates (`gencerts`), and the release notes script |

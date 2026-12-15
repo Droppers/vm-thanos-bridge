@@ -29,7 +29,8 @@ A `Series()` request from Thanos Query goes through these steps:
    bridge decodes them without parsing text. If a native export can't be decoded, the bridge switches
    to the JSON export (`/api/v1/export`) and keeps using it
    (`vmbridge_store_native_export_fallbacks_total`).
-4. **Samples are trimmed and re-encoded.** Samples outside the requested range are dropped, and a
+4. **Samples are trimmed and re-encoded.** Samples outside the requested range are dropped (during
+   a [hand-off](#hand-off-to-store-gateway), the range is first extended to whole windows), and a
    series' fragments are joined. Samples are then encoded into Prometheus XOR chunks of at most 120
    samples. Chunks are cut at the same epoch-aligned window boundaries as the shipped blocks, so the
    bridge and Store Gateway can produce identical chunks when they have the same samples (see
@@ -98,7 +99,7 @@ Prometheus:
 | Targets | `/api/v1/targets` of vmsingle or vmagent | `--targets.url` (defaults to `--vm.url`; disabled for vmselect, which has no targets API) |
 | Metadata | `/api/v1/metadata` | `--metadata.url` (defaults to `--vm.url`) |
 
-Set a URL to `none` to disable that API. `vmbridge_sidecar_api_requests_total` counts requests by API
+Set `--targets.url` or `--metadata.url` to `none` to disable that API. `vmbridge_sidecar_api_requests_total` counts requests by API
 and result.
 
 ## Building and shipping blocks
@@ -133,7 +134,7 @@ and the shipper does not mark the window as uploaded.
 
 Both export formats stream storage blocks, so a series arrives in several fragments, mostly right
 after each other. The bridge joins them before encoding, holding up to `--shipper.coalesce-samples`
-samples (about 64 MiB) for this. Fragments that arrive later are merged during the sort. The
+samples (2Mi, 32 MiB, by default) for this. Fragments that arrive later are merged during the sort. The
 resulting block is the same either way.
 
 ### Writing the block
@@ -191,7 +192,11 @@ time range, such as replica-deduplicated compactor output, don't establish match
   The scan fails closed: if metadata or deletion markers can't be read, shipping pauses.
 - **Durable state.** The shipper's state is written with fsync and copy-on-write: the in-memory state
   only changes after a successful write. An unusable state file (corrupt, or from a newer version) is
-  moved aside, and the shipper recovers from the bucket scan.
+  moved aside, and the shipper recovers from the bucket scan. The state belongs to one stream: its
+  bucket and prefix, through a marker object under `vmbridge-state/`, its external labels, and its
+  block duration. The bridge refuses to start with state from an older version or from a different
+  stream, and leaves the file untouched. If the marker is missing from the bucket, shipping pauses.
+  See [Configuration](configuration.md#building-and-shipping-blocks).
 - **No silent gaps.** Windows that fall behind `--shipper.max-catch-up` are recorded as abandoned and
   counted in `vmbridge_shipper_windows_total{result="abandoned"}`.
 

@@ -178,7 +178,7 @@ func cmdRun(args []string) error {
 		shipInterval   = fs.Duration("shipper.interval", time.Minute, "how often to look for closed windows")
 		runBufferMB    = fs.Int("shipper.run-buffer-mb", 64, "in-memory buffer before spilling a sorted run (MiB)")
 		scanBucket     = fs.Bool("shipper.scan-bucket", true, "scan the bucket on startup for existing coverage and overlapping blocks")
-		coalesce       = fs.Int("shipper.coalesce-samples", 0, "samples kept to join a series' fragments before encoding (0 = default 2Mi, about 64MiB; negative = off); more helps when VictoriaMetrics has many CPUs")
+		coalesce       = fs.Int("shipper.coalesce-samples", 0, "samples kept to join a series' fragments before encoding (0 = default 2Mi, 32MiB; negative = off); more helps when VictoriaMetrics has many CPUs")
 		shutdownUpload = fs.Duration("shipper.shutdown-upload-timeout", 5*time.Minute, "on shutdown, let an upload in progress finish for up to this long (0 = abort it; a second signal aborts right away); set the pod's terminationGracePeriodSeconds above it")
 		exportFormat   = fs.String("shipper.export-format", "native", "export used to build blocks: native (/api/v1/export/native, VictoriaMetrics' storage blocks: about a third of the CPU of json on both sides; falls back to json if it can't be decoded) or json (/api/v1/export)")
 		rulesURL       = fs.String("rules.url", "", "vmalert URL for the Thanos Rules API (rules and alerts; empty disables it)")

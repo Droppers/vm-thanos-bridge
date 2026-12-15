@@ -27,14 +27,16 @@ If a proxy sits in front of VictoriaMetrics, it must allow those paths.
 
 The shipper streams all series for a window in one request. VictoriaMetrics' export limits must
 allow that request. If an export hits `-search.maxExportSeries` or `-search.maxExportDuration`,
-the window build fails rather than uploading an incomplete block. See
+the window build fails rather than uploading an incomplete block. With the native format,
+VictoriaMetrics' error message arrives inside the stream and can't be decoded, so the bridge also
+retries the window with JSON and keeps using JSON until it restarts. See
 [Troubleshooting](monitoring.md#troubleshooting).
 
 ## External labels and replicas
 
 | Flag | Default | Description |
 |---|---|---|
-| `--label` | | External label `name=value`. Repeatable |
+| `--label` | | External label `name=value`. Repeatable; at least one is required |
 | `--replica-label` | `prometheus_replica` | External label Thanos deduplicates on. Repeatable |
 
 External labels identify the bridge's data in Thanos, like a Prometheus `external_labels` section.
@@ -49,8 +51,6 @@ replica. On Kubernetes, use the pod name: `--label=prometheus_replica=$(POD_NAME
 The shipper uses it to recognize deduplicated blocks, and the StoreAPI only removes labels from
 this list when Thanos requests `WithoutReplicaLabels`. Keep it the same as Compactor's
 `--deduplication.replica-label` and Thanos Query's `--query.replica-label`.
-Before upgrading, check any non-default replica labels explicitly. A label configured only in
-Query is no longer stripped by the bridge and can prevent deduplication between live and shipped data.
 
 ## Retention and timing
 
@@ -60,7 +60,7 @@ Query is no longer stripped by the bridge and can prevent deduplication between 
 | `--shipper.block-duration` | `2h` | Window (block) size |
 | `--shipper.upload-delay` | `30m` | How long to wait after a window closes before building it |
 | `--shipper.stagger-per-ordinal` | `0` | Extra upload delay per replica ordinal (the trailing `-N` of `$POD_NAME` or the hostname) |
-| `--shipper.max-catch-up` | `44h` | Never build windows older than this |
+| `--shipper.max-catch-up` | `44h` | Never build windows older than this. `0` = no limit besides `--store.retention` |
 | `--shipper.handoff-grace` | `30m` | Keep serving a window through the StoreAPI for this long after its upload |
 | `--shipper.initial-backfill` | `0` | On first start, also ship windows this far back |
 
@@ -71,7 +71,8 @@ These settings depend on each other:
   VictoriaMetrics, with `--store.retention=48h`.
 - **A window must be built while VictoriaMetrics still has all of it.** The catch-up period, the
   block duration, and the upload delay, including the stagger of the highest replica, must add up to
-  less than `--store.retention`. The bridge refuses to start otherwise. With the defaults, that's
+  less than `--store.retention`. With object storage configured, the bridge refuses to start
+  otherwise; `--shipper.max-catch-up=0` turns this check off. With the defaults, that's
   44h + 2h + 30m = 46h30m. Two replicas with a 30-minute stagger need 47h on replica 1. A fourth
   replica (ordinal 3, stagger 1h30m) would reach 48h and refuse to start.
 - **The hand-off must outlast Store Gateway's sync.** Store Gateway checks the bucket every 15
@@ -137,22 +138,17 @@ for every call: VictoriaMetrics' memory stays flat, but live series take about s
 | Flag | Default | Description |
 |---|---|---|
 | `--objstore.config-file` | | Thanos object storage configuration. Shipping is disabled when empty |
-| `--objstore.config` | | The same, as inline YAML |
+| `--objstore.config` | | The same, as inline YAML. Ignored when `--objstore.config-file` is set |
 | `--shipper.dir` | `/data/vmbridge` | Working directory for block builds, shipper state, and (by default) query spill files. Use persistent storage |
 | `--shipper.interval` | `1m` | How often to look for closed windows |
 | `--shipper.max-backoff` | `30m` | Maximum retry backoff after failed windows or object storage errors |
 | `--shipper.scan-bucket` | `true` | Scan the bucket on startup for existing coverage and overlapping blocks |
 | `--shipper.shutdown-upload-timeout` | `5m` | On shutdown, let an upload in progress finish for up to this long. `0` aborts it, and a second signal stops right away |
 | `--shipper.export-format` | `native` | `native` (falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
-| `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding. `0` = 2Mi samples (about 64 MiB); negative = off |
+| `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding. `0` = 2Mi samples (32 MiB); negative = off |
 | `--shipper.run-buffer-mb` | `64` | Build memory, in MiB, before a sorted run is spilled to disk |
 
 **Rotating credentials?** Keep your existing `--shipper.dir` when the bucket and prefix stay the same.
-
-**Using legacy state?** The bridge refuses to start with state from before bucket binding, or
-state with no bucket marker, and leaves the file untouched. Keep the old directory and use a new
-`--shipper.dir` with `--shipper.scan-bucket` enabled. Use `--shipper.initial-backfill` if you need
-to pick up windows that hadn't shipped yet.
 
 **Changing the bucket, its prefix, external labels, or block duration?** Stop the old shipper and
 start with a new `--shipper.dir`. Keep `--shipper.scan-bucket` enabled if the destination already
@@ -184,6 +180,7 @@ uploads and avoid duplicate blocks after a restart.
 
 - **If the state file is unusable** (corrupt, or from a newer version), the bridge moves it aside,
   scans the bucket, and ships every window within `--shipper.max-catch-up` that's missing from it.
+  With `--shipper.scan-bucket=false`, it starts as it does the first time instead.
 - **If the directory is lost entirely,** the bridge starts as it does the first time: it only ships
   windows that close from then on. To ship the windows it hadn't uploaded yet, start it once with
   `--shipper.initial-backfill` covering them. The bucket scan keeps it from uploading windows that
@@ -218,12 +215,14 @@ If vmagent scrapes instead of vmsingle, point `--targets.url` at vmagent (`http:
 | `--grpc.tls-min-version` | `1.3` | Minimum TLS version: `1.0`, `1.1`, `1.2`, or `1.3` |
 | `--http.address` | `:10902` | `/metrics`, `/-/healthy`, and `/-/ready` |
 | `--http.enable-pprof` | `false` | Also serve `/debug/pprof` on the HTTP address |
-| `--log.level` | `info` | `debug`, `info`, or `warn` |
+| `--log.level` | `info` | `debug`, `info`, `warn`, or `error` |
 
 The bridge has no authentication of its own, just like the Thanos sidecar:
 
-- **gRPC.** Anyone who can reach the gRPC port can read all data within the retention, and the Rules
-  and Targets APIs expose your alerting rules and scrape targets. Keep the port on a trusted network,
+- **gRPC.** Anyone who can reach the gRPC port can read all data the StoreAPI serves (see
+  [Advertised time range](how-it-works.md#advertised-time-range); the full retention with
+  `--store.window=0` or without object storage), and the Rules and Targets APIs expose your alerting
+  rules and scrape targets. Keep the port on a trusted network,
   or enable TLS. With `--grpc.tls-client-ca`, only clients with a certificate signed by that CA can
   connect.
 - **HTTP.** Metrics, health endpoints, and pprof are served without TLS or authentication. Keep the

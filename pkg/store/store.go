@@ -158,7 +158,7 @@ func New(c *vm.Client, opts Options, logger *slog.Logger, reg prometheus.Registe
 			Name: "vmbridge_store_sort_spill_runs_total", Help: "Sorted runs spilled to disk by Series() calls.",
 		}),
 		fragments: f.NewCounter(prometheus.CounterOpts{
-			Name: "vmbridge_store_merged_fragments_total", Help: "Series fragments (reduce_mem_usage exports) merged by Series() calls.",
+			Name: "vmbridge_store_merged_fragments_total", Help: "Series fragments merged while sorting by Series() calls.",
 		}),
 		waiting: f.NewGauge(prometheus.GaugeOpts{
 			Name: "vmbridge_store_series_waiting", Help: "Exports waiting for an export slot.",

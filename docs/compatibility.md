@@ -4,10 +4,10 @@
 
 | Component | Versions |
 |---|---|
-| VictoriaMetrics single-node, vmalert, vmagent | v1.157.0, v1.158.0 |
-| VictoriaMetrics cluster (vmselect, vminsert, two vmstorage nodes) | v1.157.0-cluster, v1.158.0-cluster |
-| VictoriaMetrics' native export format, decoded samples bit-identical to the JSON export | v1.87.0, v1.102.0, v1.122.0, v1.157.0, v1.158.0 (the last two single-node and cluster) |
-| Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.4, v0.42.5 |
+| VictoriaMetrics single-node, vmalert, vmagent | v1.158.0 |
+| VictoriaMetrics cluster (vmselect, vminsert, two vmstorage nodes) | v1.158.0-cluster |
+| VictoriaMetrics' native export format, decoded samples bit-identical to the JSON export | v1.87.0, v1.102.0, v1.122.0, v1.158.0 (the last single-node and cluster) |
+| Thanos Query, Query Frontend, Store Gateway, Compactor | v0.42.5 |
 | Prometheus Operator configuration (`promconfig-sync`) | The `prometheus.yaml.gz` Secret format of current releases |
 
 CI runs the smoke test against VictoriaMetrics v1.158.0 (single-node and cluster) and checks the
@@ -26,7 +26,8 @@ VictoriaMetrics' Go packages.
   - `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`,
     `/api/v1/targets`, `/api/v1/metadata`, and `/health`
   - for a cluster, the same paths below `/select/<tenant>/prometheus`, plus `deny_partial_response`
-    and `isPartial`
+    and `isPartial`. `/health` is at vmselect's root, and targets come from vmagent
+    (`--targets.url`), because vmselect has no targets API
   - vmalert's `/api/v1/rules`
 - **Thanos:**
   - the StoreAPI, InfoAPI, Rules, Targets, and Metadata protobuf definitions. The Go code is
@@ -39,16 +40,15 @@ VictoriaMetrics' Go packages.
 
 Blocks are standard Thanos blocks: once uploaded, they stay readable whatever happens to the bridge.
 Blocks built by the bridge pass `thanos tools bucket verify`, and go through compaction and
-downsampling with a compactor that halts on any error (`make e2e`).
+downsampling with a compactor that halts on any error (`make e2e` with `DAYS=4`).
 
 Newer Thanos and VictoriaMetrics releases usually keep these interfaces; Thanos' protobuf changes are
 additive. If one does change, the bridge needs an update.
 
 ## Versioning
 
-Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, minor releases may change
-flags, metrics, and the shipper's state format. The [changelog](../CHANGELOG.md) lists such changes,
-with upgrade notes.
+Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, any release may change
+flags, metrics, and the shipper's state format. The [changelog](../CHANGELOG.md) lists such changes.
 
 ## Limitations
 
