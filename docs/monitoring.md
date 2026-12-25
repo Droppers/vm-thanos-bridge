@@ -22,6 +22,7 @@ Besides the metrics below, the bridge exposes the standard Go and process metric
 | Metric | Type | Description |
 |---|---|---|
 | `vmbridge_shipper_oldest_unshipped_window_age_seconds` | gauge | Time since the end of the oldest closed window whose data isn't in the bucket (`0` = none). Normally below the upload delay plus build time |
+| `vmbridge_shipper_ready` | gauge | `1` once the start-up checks (bucket access, interrupted uploads, bucket scan) succeeded. Nothing is shipped before that |
 | `vmbridge_shipper_pending_windows` | gauge | Closed windows past the upload delay that aren't shipped yet |
 | `vmbridge_shipper_windows_total{result}` | counter | Windows by outcome, see below |
 | `vmbridge_shipper_last_success_timestamp_seconds` | gauge | Time of the last successful upload |
@@ -41,7 +42,7 @@ The `result` label of `vmbridge_shipper_windows_total`:
 | `covered` | Blocks in the bucket already covered the window, for example blocks uploaded before a state reset, or Compactor output |
 | `recovered` | An upload whose outcome was unknown (after a restart or an object storage error) turned out to be complete |
 | `failed` | Building or uploading failed. The window is retried with backoff |
-| `abandoned` | The window fell behind `--shipper.max-catch-up` and won't be shipped automatically |
+| `abandoned` | The window won't be shipped automatically: it fell behind `--shipper.max-catch-up`, or Compactor already merged the blocks around it |
 
 ### Queries
 
@@ -77,8 +78,14 @@ groups:
         for: 15m
         labels: {severity: warning}
 
-      # Windows that won't be shipped automatically. Use build-block to ship them while
-      # VictoriaMetrics still has the data.
+      # The shipper can't start: check its log for bucket access or unreadable block metadata.
+      - alert: VMBridgeShipperNotReady
+        expr: vmbridge_shipper_ready == 0
+        for: 15m
+        labels: {severity: warning}
+
+      # Windows that won't be shipped automatically and will be missing from the bucket. See
+      # "Windows were abandoned" below for how to ship them.
       - alert: VMBridgeWindowAbandoned
         expr: increase(vmbridge_shipper_windows_total{result="abandoned"}[1h]) > 0
         labels: {severity: critical}
@@ -123,9 +130,12 @@ lines (`component=shipper`) and at `vmbridge_shipper_windows_total{result="faile
   [Performance and sizing](performance.md#memory) and
   [`--shipper.shutdown-upload-timeout`](configuration.md#building-and-shipping-blocks).
 
-**Windows were abandoned.** The bridge was down, or failing, for longer than
-`--shipper.max-catch-up`. The data is still queryable through the bridge until VictoriaMetrics'
-retention removes it. Use [`build-block`](commands.md#build-block) to ship those windows before then.
+**Windows were abandoned.** Either the bridge was down, or failing, for longer than
+`--shipper.max-catch-up`, or a window kept failing until Compactor merged the blocks around it (the
+log says which). The data is still queryable through the bridge until VictoriaMetrics' retention
+removes it. You can ship those windows with [`build-block`](commands.md#build-block) before then, but
+only if they don't overlap a compacted block, or if Compactor runs with vertical compaction
+(`--deduplication.replica-label` turns it on). Otherwise Compactor halts on the overlap.
 
 **`vmbridge_store_series_waiting` is often above zero.** Queries wait for an export slot. Raise
 `--store.max-concurrent-series` if VictoriaMetrics has CPU and memory to spare, or set a smaller

@@ -74,6 +74,16 @@ func parseTime(s string) (int64, error) {
 	return t.UnixMilli(), nil
 }
 
+// parseFlags parses args and rejects anything that isn't a flag: the flag
+// package stops there and would silently ignore the flags after it.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	_ = fs.Parse(args) // exits on errors
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q (boolean flags need the form --flag=false)", fs.Arg(0))
+	}
+	return nil
+}
+
 func newLogger(lvl string) *slog.Logger {
 	return logging.New(os.Stderr, logging.ParseLevel(lvl))
 }
@@ -161,7 +171,7 @@ func cmdRun(args []string) error {
 		retention      = fs.Duration("store.retention", 48*time.Hour, "VictoriaMetrics retention; the StoreAPI never serves older data")
 		storeWindow    = fs.Duration("store.window", 6*time.Hour, "serve at least this far back, plus everything not yet in the bucket (0 = full retention)")
 		maxSamples     = fs.Int64("store.max-samples", 50_000_000, "max samples per Series() call (0 = unlimited)")
-		storeTmpDir    = fs.String("store.tmp-dir", "", "spill dir for sorting large Series() results (default <shipper.dir>/store-tmp)")
+		storeTmpDir    = fs.String("store.tmp-dir", "", "directory for spilling large Series() results, in a vmbridge-store subdirectory (default <shipper.dir>/store-tmp)")
 		sortBufferMB   = fs.Int("store.sort-buffer-mb", 64, "in-memory sort budget per Series() call before spilling (MiB)")
 		exportReduce   = fs.Bool("store.export-reduce-mem", false, "with --store.export-format=json: use reduce_mem_usage exports for every Series() call (flat VM memory, ~6x more data for live series)")
 		storeFormat    = fs.String("store.export-format", "native", "export used by Series(): native (/api/v1/export/native; falls back to json if it can't be decoded) or json (/api/v1/export)")
@@ -188,7 +198,9 @@ func cmdRun(args []string) error {
 	var replicaLabels multiFlag
 	fs.Var(&extLabels, "label", "external label name=value (repeatable), e.g. prometheus_replica=$(POD_NAME)")
 	fs.Var(&replicaLabels, "replica-label", "external label Thanos deduplicates on (repeatable, default prometheus_replica)")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	if len(replicaLabels) == 0 {
 		replicaLabels = multiFlag{"prometheus_replica"}
 	}
@@ -432,7 +444,9 @@ func cmdPromConfigSync(args []string) error {
 	once := fs.Bool("once", false, "render once and exit (use as init container)")
 	logLevel := fs.String("log.level", "info", "debug|info|warn")
 	fs.Var(&env, "env", "NAME=VALUE substituted for $(NAME) (repeatable)")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 
 	envs := map[string]string{"SHARD": "0"}
 	for _, kv := range env {
@@ -479,7 +493,9 @@ func cmdBuildBlock(args []string) error {
 	format := fs.String("format", "native", "export format: native or json")
 	coalesce := fs.Int("coalesce-samples", 0, "sample budget for joining a series' fragments before encoding (0 = default, negative = off)")
 	fs.Var(&extLabels, "label", "external label name=value (repeatable)")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	if *cpuProfile != "" {
 		f, err := os.Create(*cpuProfile)
 		if err != nil {

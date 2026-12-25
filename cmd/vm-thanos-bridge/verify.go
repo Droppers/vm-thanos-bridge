@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -66,7 +67,9 @@ func cmdVerify(args []string) error {
 	)
 	fs.Var(&extLabels, "label", "external label of the replica under test, name=value (repeatable)")
 	fs.Var(&dropLabels, "query.drop-label", "label ignored when matching series with the reference (repeatable, default prometheus_replica, prometheus)")
-	_ = fs.Parse(args)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
 	if len(dropLabels) == 0 {
 		dropLabels = multiFlag{"prometheus_replica", "prometheus"}
 	}
@@ -139,7 +142,7 @@ func cmdVerify(args []string) error {
 		mux.HandleFunc("/mismatches", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, fz.Reports()) })
 		go fz.Run(ctx, *fuzzPause)
 		started++
-		logger.Info("fuzzer started", "vm", *vmURL, "store", *storeAddr, "labels", ext.String())
+		logger.Info("fuzzer started", "vm", redactURL(*vmURL), "store", *storeAddr, "labels", ext.String())
 	}
 
 	if *queryURL != "" {
@@ -161,7 +164,7 @@ func cmdVerify(args []string) error {
 		mux.HandleFunc("/queries", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, qc.Last()) })
 		go qc.Run(ctx, *queryInterval)
 		started++
-		logger.Info("query checks started", "queries", len(qs), "query", *queryURL, "frontend", *frontendURL, "reference", *referenceURL)
+		logger.Info("query checks started", "queries", len(qs), "query", redactURL(*queryURL), "frontend", redactURL(*frontendURL), "reference", redactURL(*referenceURL))
 	}
 	if started == 0 {
 		return fmt.Errorf("nothing to do: set --vm.url/--store.address and/or --query.url")
@@ -217,4 +220,13 @@ func replayReports(ctx context.Context, fz *verify.Fuzzer, file string) error {
 	}
 	fmt.Printf("%d of %d cases clean now\n", clean, len(reports))
 	return nil
+}
+
+// redactURL hides the password of a URL for logging.
+func redactURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return "(invalid URL)"
+	}
+	return u.Redacted()
 }

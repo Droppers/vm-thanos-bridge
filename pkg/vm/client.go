@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -76,13 +77,18 @@ func FormatTime(ms int64) string {
 // IsCluster reports whether the base URL points at vmselect (/select/<tenant>/...).
 func (c *Client) IsCluster() bool { return strings.Contains(c.base.Path, "/select/") }
 
+// post sends a request to path, in its escaped form, below the base URL.
 func (c *Client) post(ctx context.Context, path string, form url.Values) (*http.Response, error) {
 	// vmselect otherwise answers with whatever the reachable vmstorage nodes have when
 	// some are down (marked only by "isPartial" in JSON responses, not at all in exports
 	// of listed names): fail instead. Single-node VictoriaMetrics ignores the argument.
 	form.Set("deny_partial_response", "1")
 	u := *c.base
-	u.Path += path
+	u.RawPath = u.EscapedPath() + path
+	var err error
+	if u.Path, err = url.PathUnescape(u.RawPath); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, err
@@ -299,6 +305,17 @@ func yolo(b []byte) string {
 	return unsafe.String(&b[0], len(b))
 }
 
+// validUTF8 returns s with invalid UTF-8 bytes replaced by U+FFFD.
+// VictoriaMetrics accepts such label values, but gRPC messages can't have them.
+// Everything read from VictoriaMetrics goes through this, so queries and blocks
+// have the same labels.
+func validUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return string([]rune(s)) // byte by byte, like encoding/json
+}
+
 func decodeSeries(v *fastjson.Value, sb *labels.ScratchBuilder, s *Series) error {
 	metric := v.GetObject("metric")
 	if metric == nil {
@@ -312,7 +329,7 @@ func decodeSeries(v *fastjson.Value, sb *labels.ScratchBuilder, s *Series) error
 		if len(vb) == 0 {
 			return
 		}
-		sb.Add(yolo(k), yolo(vb))
+		sb.Add(validUTF8(yolo(k)), validUTF8(yolo(vb)))
 	})
 	sb.Sort()
 	s.Labels = sb.Labels()
@@ -566,7 +583,7 @@ func (c *Client) stringList(ctx context.Context, path string, form url.Values) (
 	data := v.GetArray("data")
 	out := make([]string, 0, len(data))
 	for _, item := range data {
-		out = append(out, string(item.GetStringBytes()))
+		out = append(out, validUTF8(string(item.GetStringBytes())))
 	}
 	return out, nil
 }

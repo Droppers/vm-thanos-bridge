@@ -9,6 +9,37 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+### Added
+
+- `vmbridge_shipper_ready`, and an alert for a shipper that can't start.
+
+### Changed
+
+- `--store.tmp-dir`: the bridge only uses, and empties, its own `vmbridge-store` subdirectory.
+- Arguments that aren't flags are rejected. The flags after them used to be ignored silently, for
+  example after `--shipper.scan-bucket false` instead of `--shipper.scan-bucket=false`.
+- The bucket scan skips blocks created before the retention, and is repeated before a window is
+  shipped late.
+
+### Fixed
+
+- `--store.tmp-dir` deleted everything in the directory it pointed to.
+- Windows that closed while a new bridge couldn't use the bucket yet, or between a corrupt state file
+  and the first sync, were never shipped.
+- A window that failed was taken for shipped after Compactor had merged the blocks around it and the
+  bridge restarted. Without a restart, shipping it late uploaded an overlapping block, which halts
+  Compactor. Such windows are now abandoned, and stay queryable from VictoriaMetrics.
+- The shipping metrics looked healthy while the start-up checks kept failing.
+- Windows older than the retention after a long downtime weren't counted as abandoned.
+- The first `abandoned` window didn't trigger the suggested alert: all results of
+  `vmbridge_shipper_windows_total` now exist from the start.
+- A damaged local block paused all shipping until a restart. It's now built again.
+- Windows recorded as empty while the clock was ahead were never built.
+- Label values with invalid UTF-8 made every query that returned them fail.
+- `LabelValues` returned nothing for label names with characters such as `/` or a space.
+- `label!~".*"` returned series. It matches nothing in Prometheus.
+- `verify` logged passwords in URLs.
+
 ## [0.1.1] - 2026-12-14
 
 Tested with VictoriaMetrics v1.158.0 (single-node and cluster) and Thanos v0.42.5. The container

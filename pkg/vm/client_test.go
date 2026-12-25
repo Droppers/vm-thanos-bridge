@@ -299,3 +299,25 @@ func TestSortDedupFastPathMatchesSort(t *testing.T) {
 		}
 	}
 }
+
+func TestLabelNamesAreEscapedOnce(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.Path)
+		_, _ = w.Write([]byte(`{"status":"success","data":[]}`))
+	}))
+	defer srv.Close()
+	c, err := New(srv.URL+"/select/0/prometheus", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"job", "k8s.pod/name", "my label", "50%", "..", "ä?#"}
+	for i, name := range names {
+		if _, err := c.LabelValues(t.Context(), name, nil, 0, 1000, 0); err != nil {
+			t.Fatal(err)
+		}
+		if want := "/select/0/prometheus/api/v1/label/" + name + "/values"; got[i] != want {
+			t.Errorf("got %s, want %s", got[i], want)
+		}
+	}
+}

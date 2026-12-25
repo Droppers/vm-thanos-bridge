@@ -183,13 +183,20 @@ time range, such as replica-deduplicated compactor output, don't establish match
   `--shipper.max-backoff`. An object storage error pauses the whole shipper, so an outage neither
   re-exports every pending window from VictoriaMetrics again and again nor fills the disk with built
   blocks.
-- **Overlap checks.** On start, the shipper scans the bucket (`--shipper.scan-bucket`). Only
-  blocks of its own replica, or blocks Compactor produced from them (replica labels removed, or
-  `prometheus_replica="deduped"`), count as coverage. Blocks marked for deletion don't, and a window
-  must be covered completely to be skipped. If a block with the same external labels only partly
-  covers a window, the shipper logs its ULID and leaves that window queryable from VictoriaMetrics
-  rather than writing an overlapping block. Resolve the overlap and restart the shipper to rescan.
+- **Overlap checks.** On start, and again before it ships a window late, the shipper scans the bucket
+  (`--shipper.scan-bucket`). Only blocks of its own replica, or blocks Compactor produced from them
+  (replica labels removed, or `prometheus_replica="deduped"`), count as coverage. Blocks marked for
+  deletion don't, and a window must be covered completely to be skipped. If a block with the same
+  external labels only partly covers a window, the shipper logs its ULID and leaves that window
+  queryable from VictoriaMetrics rather than writing an overlapping block. Resolve the overlap and
+  restart the shipper to rescan.
   The scan fails closed: if metadata or deletion markers can't be read, shipping pauses.
+- **Compactor can close a gap.** If a window fails while newer ones ship, Compactor merges the blocks
+  around it into one block whose time range includes the missing window. The shipper compares that
+  block's sources with the blocks it uploaded, so it doesn't take the window for shipped. It doesn't
+  upload the window either, because Compactor halts on overlapping blocks. It records the window as
+  abandoned instead. Blocks deduplicated from several replicas are the exception: Compactor then uses
+  vertical compaction, which merges overlaps, so the late window is still shipped.
 - **Durable state.** The shipper's state is written with fsync and copy-on-write: the in-memory state
   only changes after a successful write. An unusable state file (corrupt, or from a newer version) is
   moved aside, and the shipper recovers from the bucket scan. The state belongs to one stream: its
@@ -197,8 +204,10 @@ time range, such as replica-deduplicated compactor output, don't establish match
   block duration. The bridge refuses to start with state from an older version or from a different
   stream, and leaves the file untouched. If the marker is missing from the bucket, shipping pauses.
   See [Configuration](configuration.md#building-and-shipping-blocks).
-- **No silent gaps.** Windows that fall behind `--shipper.max-catch-up` are recorded as abandoned and
-  counted in `vmbridge_shipper_windows_total{result="abandoned"}`.
+- **No silent gaps.** The first window is saved when the bridge first starts, so windows that close
+  before it can use the bucket are shipped too. Windows that can't be shipped any more are recorded as
+  abandoned and counted in `vmbridge_shipper_windows_total{result="abandoned"}`, including those that
+  VictoriaMetrics' retention removed during a long downtime.
 
 Failure-injection tests in `pkg/shipper` cover these properties.
 

@@ -49,3 +49,22 @@ func TestShipperRestartAfterObjectStoreYAMLEdit(t *testing.T) {
 		}
 	}
 }
+
+func TestStrayArgumentsAreRejected(t *testing.T) {
+	args := []string{"--shipper.scan-bucket", "false", "--objstore.config-file=/etc/thanos/bucket.yaml"}
+	for name, cmd := range map[string]func([]string) error{"run": cmdRun, "build-block": cmdBuildBlock, "promconfig-sync": cmdPromConfigSync, "verify": cmdVerify} {
+		a := args
+		if name != "run" {
+			a = []string{"stray"}
+		}
+		if err := cmd(a); err == nil || !strings.Contains(err.Error(), "unexpected argument") {
+			t.Errorf("%s: flags after a stray argument would be ignored silently, got %v", name, err)
+		}
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	if got := redactURL("http://user:secret@vm:8428/x"); strings.Contains(got, "secret") || !strings.Contains(got, "vm:8428/x") {
+		t.Fatal(got)
+	}
+}

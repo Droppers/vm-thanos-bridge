@@ -83,6 +83,18 @@ supported: dashboards and rules written for native histograms need the classic f
 
 VictoriaMetrics doesn't store exemplars, and the bridge doesn't implement the Exemplars API.
 
+### Connection resets inside a VictoriaMetrics cluster
+
+`vmselect` ends an export as if it were complete when its connection to `vmstorage` is reset and the
+retry is reset too (as of v1.158.0). Exports have no end marker, so the bridge can't notice, and the
+block misses data. In tests, stopping, killing, and restarting `vmstorage` was always detected.
+Single-node VictoriaMetrics isn't affected.
+
+### Invalid UTF-8
+
+VictoriaMetrics accepts label values that aren't valid UTF-8, but Thanos' APIs don't. The bridge
+replaces each invalid byte with the replacement character U+FFFD, in queries and in blocks.
+
 ### Value precision
 
 VictoriaMetrics stores values as a decimal mantissa of about 12 to 15 significant digits, with an

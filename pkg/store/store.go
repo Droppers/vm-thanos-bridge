@@ -121,8 +121,11 @@ var reqSeq atomic.Uint64
 // New creates a Store.
 func New(c *vm.Client, opts Options, logger *slog.Logger, reg prometheus.Registerer) *Store {
 	if opts.TmpDir == "" {
-		opts.TmpDir = filepath.Join(os.TempDir(), "vmbridge-store")
+		opts.TmpDir = os.TempDir()
 	}
+	// Work in a directory of our own: it is emptied below, and TmpDir can be one
+	// that holds other files.
+	opts.TmpDir = filepath.Join(opts.TmpDir, "vmbridge-store")
 	if opts.MaxConcurrentSeries <= 0 {
 		opts.MaxConcurrentSeries = 4
 	}
@@ -264,6 +267,9 @@ func matchesExternalLabels(ms []*thanospb.LabelMatcher, ext labels.Labels) (bool
 	for _, m := range pms {
 		v := ext.Get(m.Name)
 		if v == "" {
+			if m.Type == labels.MatchNotRegexp && m.Value == ".*" {
+				return false, nil, nil // matches nothing; VictoriaMetrics ignores it
+			}
 			rest = append(rest, m)
 			continue
 		}
@@ -829,7 +835,7 @@ func (s *Store) LabelValues(ctx context.Context, r *thanospb.LabelValuesRequest)
 		return nil, unavailable(err)
 	}
 	sort.Strings(vals)
-	return &thanospb.LabelValuesResponse{Values: vals}, nil
+	return &thanospb.LabelValuesResponse{Values: slices.Compact(vals)}, nil
 }
 
 func (s *Store) observe(method string, start time.Time, err error) {

@@ -277,11 +277,11 @@ func (d *nativeDecoder) decodeMetricName(src []byte) (labels.Labels, error) {
 	}
 	part := func(i int) string { return yolo(d.tag[spans[i]:spans[i+1]]) }
 	if name := part(0); name != "" {
-		d.sb.Add(labels.MetricName, name)
+		d.sb.Add(labels.MetricName, validUTF8(name))
 	}
 	for i := 1; i+1 < len(spans); i += 2 {
 		if k, v := part(i), part(i+1); k != "" && v != "" {
-			d.sb.Add(k, v)
+			d.sb.Add(validUTF8(k), validUTF8(v))
 		}
 	}
 	d.sb.Sort()

@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -766,5 +769,63 @@ func TestSeriesNativeFallsBackToJSON(t *testing.T) {
 				t.Fatalf("want the native export tried once, then JSON for every request: %d native, %d JSON", f.nativeN, f.exportCalls())
 			}
 		})
+	}
+}
+
+func TestTmpDirKeepsOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	other, spill := filepath.Join(dir, "data", "important"), filepath.Join(dir, "vmbridge-store", "series-1-1", "run")
+	for _, f := range []string{other, spill} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setup(t, &fakeVM{}, 0, func(o *Options) { o.TmpDir = dir })
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("--store.tmp-dir can hold other files, they must stay: %v", err)
+	}
+	if _, err := os.Stat(spill); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("spill files of an earlier run must be removed, got %v", err)
+	}
+}
+
+func TestInvalidUTF8FromVictoriaMetrics(t *testing.T) {
+	now := time.Now().UnixMilli()
+	const bad, want = "b\xff\xfed", "b\uFFFD\uFFFDd"
+	f := &fakeVM{series: []string{strings.Replace(line("up", "JOB", "", []int64{now - 1000}), "JOB", bad, 1)}, labelVal: `{"status":"success","data":["` + bad + `","ok"]}`,
+		native: func(w http.ResponseWriter, _ *http.Request) {
+			nativetest.Write(w, now-1000, now, nativetest.Block{Name: "up", Labels: []string{"job", bad}, Ts: []int64{now - 1000}, Mantissas: []int64{1}})
+		}}
+	for _, format := range []vm.ExportFormat{vm.FormatJSON, vm.FormatNative} {
+		sc, _ := setup(t, f, 0, func(o *Options) { o.ExportFormat = format })
+		stream, err := sc.Series(t.Context(), &thanospb.SeriesRequest{MinTime: now - 60000, MaxTime: now, Matchers: []*thanospb.LabelMatcher{eq("__name__", "up")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := recv(t, stream); len(got) != 1 || !strings.Contains(lstr(got[0]), want) {
+			t.Errorf("%s: %v", format, got)
+		}
+	}
+	sc, _ := setup(t, f, 0)
+	r, err := sc.LabelValues(t.Context(), &thanospb.LabelValuesRequest{Label: "job", Start: now - 60000, End: now})
+	if err != nil || !slices.Contains(r.GetValues(), want) {
+		t.Errorf("label values %q, %v", r.GetValues(), err)
+	}
+}
+
+func TestMatcherThatMatchesNothing(t *testing.T) {
+	now := time.Now().UnixMilli()
+	f := &fakeVM{series: []string{line("up", "a", "", []int64{now - 1000})}}
+	sc, _ := setup(t, f, 0)
+	stream, err := sc.Series(t.Context(), &thanospb.SeriesRequest{MinTime: now - 60000, MaxTime: now, Matchers: []*thanospb.LabelMatcher{
+		eq("__name__", "up"), {Type: thanospb.LabelMatcher_NRE, Name: "job", Value: ".*"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := recv(t, stream); len(got) != 0 || f.exportCalls() != 0 {
+		t.Fatalf(`job!~".*" matches nothing in Prometheus, got %v after %d exports`, got, f.exportCalls())
 	}
 }

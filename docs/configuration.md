@@ -102,7 +102,7 @@ For older data, or for a one-off backfill, use [`build-block`](commands.md#build
 | `--store.max-concurrent-series` | `4` | Concurrent `Series()` exports from VictoriaMetrics |
 | `--store.coalesce-wait` | `100ms` | How long the shards of a sharded query wait for each other to share one export |
 | `--store.sort-buffer-mb` | `64` | In-memory sort budget per `Series()` call, in MiB, before spilling to disk |
-| `--store.tmp-dir` | `<shipper.dir>/store-tmp` | Spill directory for sorting large `Series()` results |
+| `--store.tmp-dir` | `<shipper.dir>/store-tmp` | Directory for spilling large `Series()` results to disk. The bridge uses and empties only its `vmbridge-store` subdirectory |
 | `--store.export-format` | `native` | `native` (`/api/v1/export/native`, falls back to `json` if it can't be decoded) or `json` (`/api/v1/export`) |
 | `--store.export-reduce-mem` | `false` | With `--store.export-format=json`: use `reduce_mem_usage` exports for every `Series()` call |
 
@@ -142,7 +142,7 @@ for every call: VictoriaMetrics' memory stays flat, but live series take about s
 | `--shipper.dir` | `/data/vmbridge` | Working directory for block builds, shipper state, and (by default) query spill files. Use persistent storage |
 | `--shipper.interval` | `1m` | How often to look for closed windows |
 | `--shipper.max-backoff` | `30m` | Maximum retry backoff after failed windows or object storage errors |
-| `--shipper.scan-bucket` | `true` | Scan the bucket on startup for existing coverage and overlapping blocks |
+| `--shipper.scan-bucket` | `true` | Scan the bucket for existing coverage and overlapping blocks, on startup and before shipping a window late |
 | `--shipper.shutdown-upload-timeout` | `5m` | On shutdown, let an upload in progress finish for up to this long. `0` aborts it, and a second signal stops right away |
 | `--shipper.export-format` | `native` | `native` (falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
 | `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding. `0` = 2Mi samples (32 MiB); negative = off |
@@ -279,8 +279,10 @@ vm-thanos-bridge run \
   targets API, so without `--targets.url` the Targets API is disabled. Metric metadata is read from
   `vmselect`; it's empty unless metadata reaches your cluster (`--metadata.url=none` disables the API).
 - **Duplicate data from HA vmagents.** If two vmagents write the same series, configure
-  `-dedup.minScrapeInterval` on `vmstorage` and `vmselect`, as VictoriaMetrics recommends. The bridge
-  exports what `vmselect` returns.
+  `-dedup.minScrapeInterval` on `vmstorage` and `vmselect`, as VictoriaMetrics recommends. The exports
+  the bridge uses return the samples as they're stored, without `vmselect`'s deduplication, so recent
+  queries and blocks can have the samples of both vmagents until `vmstorage` deduplicates them in a
+  background merge.
 - **Tenants.** Run one bridge deployment per tenant (`/select/<accountID>/prometheus`), with the
   tenant as an external label, such as `--label=tenant=0`.
 

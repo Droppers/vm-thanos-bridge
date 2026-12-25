@@ -93,10 +93,11 @@ vm-thanos-bridge build-block \
 The output includes the block's ULID and directory, its series, chunks, and samples, the time spent
 exporting and writing, and the peak heap and RSS of the build.
 
-`build-block` doesn't check the bucket for existing blocks, and a running bridge only scans the bucket
-when it starts. Only use it for windows the bridge doesn't ship itself, so the bucket doesn't end up
-with two overlapping blocks of the same replica. Like the shipper, it streams a whole window in
-one export request.
+`build-block` doesn't check the bucket for existing blocks. Only use it for windows the bridge doesn't
+ship itself, and check with `thanos tools bucket inspect` that no block of the same replica overlaps
+the window, including blocks Compactor merged across it. Compactor halts on overlapping blocks unless
+vertical compaction is on. Like the shipper, `build-block` streams a whole window in one export
+request.
 
 ## verify
 
