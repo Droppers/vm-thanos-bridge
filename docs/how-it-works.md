@@ -195,8 +195,12 @@ time range, such as replica-deduplicated compactor output, don't establish match
   around it into one block whose time range includes the missing window. The shipper compares that
   block's sources with the blocks it uploaded, so it doesn't take the window for shipped. It doesn't
   upload the window either, because Compactor halts on overlapping blocks. It records the window as
-  abandoned instead. Blocks deduplicated from several replicas are the exception: Compactor then uses
-  vertical compaction, which merges overlaps, so the late window is still shipped.
+  abandoned instead. Compactor ignores new blocks for a while (`--consistency-delay`), so it can also
+  merge around a late block that was just uploaded. Once Compactor can merge a range, the shipper
+  therefore waits at least 4 hours for the result before it ships a missing window in that range. A
+  Compactor that takes longer, or that starts again at that moment, can still end up with an overlap.
+  Blocks deduplicated from several replicas are the exception: Compactor then uses vertical
+  compaction, which merges overlaps, so the late window is shipped right away.
 - **Durable state.** The shipper's state is written with fsync and copy-on-write: the in-memory state
   only changes after a successful write. An unusable state file (corrupt, or from a newer version) is
   moved aside, and the shipper recovers from the bucket scan. The state belongs to one stream: its

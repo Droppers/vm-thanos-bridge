@@ -96,7 +96,8 @@ exporting and writing, and the peak heap and RSS of the build.
 `build-block` doesn't check the bucket for existing blocks. Only use it for windows the bridge doesn't
 ship itself, and check with `thanos tools bucket inspect` that no block of the same replica overlaps
 the window, including blocks Compactor merged across it. Compactor halts on overlapping blocks unless
-vertical compaction is on. Like the shipper, `build-block` streams a whole window in one export
+vertical compaction is on. It ignores new blocks for 30 minutes (`--consistency-delay`), so stop it
+while you add a window between blocks it hasn't merged yet, and start it again after that time. Like the shipper, `build-block` streams a whole window in one export
 request.
 
 ## verify

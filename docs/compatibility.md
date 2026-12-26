@@ -93,7 +93,9 @@ Single-node VictoriaMetrics isn't affected.
 ### Invalid UTF-8
 
 VictoriaMetrics accepts label values that aren't valid UTF-8, but Thanos' APIs don't. The bridge
-replaces each invalid byte with the replacement character U+FFFD, in queries and in blocks.
+replaces each invalid byte with the replacement character U+FFFD, in queries and in blocks. Series that
+only differ in invalid bytes become one series, and a matcher for the replaced value finds nothing in
+recent data, because VictoriaMetrics still has the original.
 
 ### Value precision
 

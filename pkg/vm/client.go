@@ -453,6 +453,21 @@ func (c *Client) SeriesLabels(ctx context.Context, selectors []string, startMs, 
 	return out, nil
 }
 
+// HasSamples reports whether any series has a sample in [startMs, endMs].
+func (c *Client) HasSamples(ctx context.Context, startMs, endMs int64) (bool, error) {
+	found := errors.New("found")
+	err := c.ExportWindow(ctx, startMs, endMs, FormatJSON, func(s *Series) error {
+		if len(s.Timestamps) > 0 {
+			return found // ends the export
+		}
+		return nil
+	})
+	if errors.Is(err, found) {
+		return true, nil
+	}
+	return false, err
+}
+
 // StreamSeriesLabels reads the label sets one at a time. The caller must handle
 // an error even after receiving labels, since status fields can follow data.
 func (c *Client) StreamSeriesLabels(ctx context.Context, selectors []string, startMs, endMs int64, limit int, emit func(labels.Labels) error) error {

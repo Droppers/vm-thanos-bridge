@@ -142,7 +142,7 @@ for every call: VictoriaMetrics' memory stays flat, but live series take about s
 | `--shipper.dir` | `/data/vmbridge` | Working directory for block builds, shipper state, and (by default) query spill files. Use persistent storage |
 | `--shipper.interval` | `1m` | How often to look for closed windows |
 | `--shipper.max-backoff` | `30m` | Maximum retry backoff after failed windows or object storage errors |
-| `--shipper.scan-bucket` | `true` | Scan the bucket for existing coverage and overlapping blocks, on startup and before shipping a window late |
+| `--shipper.scan-bucket` | `true` | Scan the bucket for existing coverage and overlapping blocks, on startup and before shipping a window late. Without it, a window that ships late can overlap a compacted block, which halts Compactor |
 | `--shipper.shutdown-upload-timeout` | `5m` | On shutdown, let an upload in progress finish for up to this long. `0` aborts it, and a second signal stops right away |
 | `--shipper.export-format` | `native` | `native` (falls back to `json` if it can't be decoded) or `json` (`/api/v1/export` with `reduce_mem_usage`) |
 | `--shipper.coalesce-samples` | `0` | Samples kept to join a series' fragments before encoding. `0` = 2Mi samples (32 MiB); negative = off |
@@ -180,11 +180,15 @@ uploads and avoid duplicate blocks after a restart.
 
 - **If the state file is unusable** (corrupt, or from a newer version), the bridge moves it aside,
   scans the bucket, and ships every window within `--shipper.max-catch-up` that's missing from it.
-  With `--shipper.scan-bucket=false`, it starts as it does the first time instead.
+  With `--shipper.scan-bucket=false`, it starts as it does the first time instead. If a compacted
+  block has fewer source blocks than windows with data, there's no telling which window is missing
+  from it, and the bridge reports all of them as abandoned. Deduplicated blocks don't show whether
+  they have this replica's data, so the bridge ships those windows again and Compactor merges them.
 - **If the directory is lost entirely,** the bridge starts as it does the first time: it only ships
   windows that close from then on. To ship the windows it hadn't uploaded yet, start it once with
   `--shipper.initial-backfill` covering them. The bucket scan keeps it from uploading windows that
-  are already there.
+  are already there. Windows inside a deduplicated block count as shipped, even if that block only
+  has the other replica's data.
 
 **Shutdown.** `--shipper.shutdown-upload-timeout` only helps if the process gets that much time.
 On Kubernetes, set `terminationGracePeriodSeconds` above it. The Kubernetes example uses 330 seconds

@@ -53,6 +53,8 @@ type Options struct {
 	// CoalesceSamples is the sample budget for joining a series' fragments
 	// before encoding (0 = DefaultCoalesceSamples, negative = off).
 	CoalesceSamples int
+	// Created is the time in the block's ULID (the current time by default).
+	Created time.Time
 }
 
 // ExportFunc streams all series of the window into fn.
@@ -92,7 +94,11 @@ func Build(ctx context.Context, logger *slog.Logger, opts Options, mint, maxt in
 		return nil, errors.New("external labels are required for Thanos blocks")
 	}
 
-	id := ulid.MustNew(ulid.Now(), rand.Reader)
+	if opts.Created.IsZero() {
+		opts.Created = time.Now()
+	}
+
+	id := ulid.MustNew(ulid.Timestamp(opts.Created), rand.Reader)
 	workDir := filepath.Join(opts.Dir, id.String()+".work")
 	runDir := filepath.Join(workDir, "runs")
 	if err := os.MkdirAll(runDir, 0o755); err != nil {

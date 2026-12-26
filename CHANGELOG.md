@@ -28,13 +28,15 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
   and the first sync, were never shipped.
 - A window that failed was taken for shipped after Compactor had merged the blocks around it and the
   bridge restarted. Without a restart, shipping it late uploaded an overlapping block, which halts
-  Compactor. Such windows are now abandoned, and stay queryable from VictoriaMetrics.
+  Compactor. Such windows are now abandoned, and stay queryable from VictoriaMetrics. While Compactor
+  may be merging the blocks around a missing window, the bridge waits before it ships that window.
 - The shipping metrics looked healthy while the start-up checks kept failing.
 - Windows older than the retention after a long downtime weren't counted as abandoned.
 - The first `abandoned` window didn't trigger the suggested alert: all results of
   `vmbridge_shipper_windows_total` now exist from the start.
 - A damaged local block paused all shipping until a restart. It's now built again.
-- Windows recorded as empty while the clock was ahead were never built.
+- After a clock that was ahead was corrected, windows recorded as empty were never built, windows
+  could be shipped twice, and a bridge first started with such a clock shipped nothing.
 - Label values with invalid UTF-8 made every query that returned them fail.
 - `LabelValues` returned nothing for label names with characters such as `/` or a space.
 - `label!~".*"` returned series. It matches nothing in Prometheus.

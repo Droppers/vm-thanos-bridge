@@ -17,13 +17,16 @@
 package shipper
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -85,7 +88,16 @@ const (
 	// rescanAfter is the age from which the bucket scan is repeated before a
 	// late window is shipped.
 	rescanAfter = time.Minute
+	// mergeWait is how long Compactor gets to merge a range once it can: its
+	// --consistency-delay (30m), and the time until it's done with that range.
+	mergeWait = 4 * time.Hour
 )
+
+// mergeRanges are the ranges Compactor merges blocks into.
+var mergeRanges = []time.Duration{2 * time.Hour, 8 * time.Hour, 2 * 24 * time.Hour, 14 * 24 * time.Hour}
+
+// sinceAlways: see state.Since.
+const sinceAlways = 1
 
 type windowState struct {
 	Status string `json:"status"`
@@ -104,11 +116,12 @@ type state struct {
 	Version      int           `json:"version"`
 	Identity     stateIdentity `json:"identity"`
 	BucketMarker string        `json:"bucket_marker"`
-	// Floor is the first window start (ms) this shipper is responsible for.
+	// Floor is the first window start (ms) that isn't settled yet: the first one
+	// this shipper is responsible for, later the oldest one kept in Windows.
 	Floor int64 `json:"floor"`
 	// Since is when this state was created (ms). Windows that became due later
-	// were only ever shipped by this shipper if Windows says so. State written
-	// by 0.1.1 doesn't have it (0), which treats all windows that way.
+	// were only ever shipped by this shipper if Windows says so. sinceAlways
+	// treats all windows that way; 0 means written by 0.1.1.
 	Since   int64                  `json:"since,omitempty"`
 	Windows map[string]windowState `json:"windows"`
 	// Inflight maps window start to the ULID being uploaded (crash/lost-response recovery).
@@ -159,9 +172,11 @@ type Shipper struct {
 
 	mu             sync.Mutex
 	st             state
-	bucketVerified bool       // state cannot authorize a query handoff until the destination is checked
-	covered        []interval // sorted result of the last bucket scan, only used by the shipping loop
-	scannedAt      int64      // when that scan ran (ms)
+	bucketVerified bool           // state cannot authorize a query handoff until the destination is checked
+	covered        []interval     // sorted result of the last bucket scan, only used by the shipping loop
+	scannedAt      int64          // when that scan ran (ms)
+	scanErr        error          // and how it failed
+	hasData        map[int64]bool // whether VictoriaMetrics has data for a window, for those checked by checkForData
 	attempts       map[int64]*attempt
 	// Object storage backoff: after a bucket error nothing is built or uploaded
 	// until bucketRetryAt (a storage outage must not make the shipper build
@@ -207,7 +222,7 @@ func New(logger *slog.Logger, c *vm.Client, bkt objstore.Bucket, opts Options, r
 	}
 	f := promauto.With(reg)
 	s := &Shipper{
-		logger: logger, vm: c, bkt: bkt, opts: opts, attempts: map[int64]*attempt{},
+		logger: logger, vm: c, bkt: bkt, opts: opts, attempts: map[int64]*attempt{}, hasData: map[int64]bool{},
 		nativeFallbacks: f.NewCounter(prometheus.CounterOpts{
 			Name: "vmbridge_shipper_native_export_fallbacks_total",
 			Help: "Windows built again with the JSON export because the native export could not be decoded (JSON is used from then on).",
@@ -308,6 +323,8 @@ func (s *Shipper) loadState() error {
 		}
 		s.logger.Error("shipper state unusable, moved aside; recovering from the bucket scan", "reason", reason, "moved_to", aside)
 		if s.opts.ScanBucket {
+			// A deduplicated block doesn't tell whether this replica's data is in it.
+			s.st.Since = sinceAlways
 			return startAt(s.catchUpCutoff(now))
 		}
 		return startAt(firstStart)
@@ -316,16 +333,27 @@ func (s *Shipper) loadState() error {
 	if st.Version < stateVersion || (st.BucketMarker == "" && !unused) {
 		return fmt.Errorf("%s has no supported bucket binding (state version %d); keep the old directory and use a new --shipper.dir with --shipper.scan-bucket enabled", s.statePath(), st.Version)
 	}
-	if unused && st.Identity != identity { // settings corrected after a failed first start
+	if unused { // the settings can still change, but don't forget windows since the first start
 		s.st.Since = st.Since
-		return startAt(floorTo(st.Floor, s.dur()))
+		return startAt(min(firstStart, floorTo(st.Floor, s.dur())))
 	}
 	if st.Identity != identity {
 		return fmt.Errorf("%s belongs to a different external label set or block duration; use a different --shipper.dir for a new stream", s.statePath())
 	}
 	s.st = st.clone()
-	if s.st.Floor == 0 { // written by 0.1.1 before its first sync
+	switch {
+	case st.Floor == 0: // written by 0.1.1 before its first sync
+		s.st.Since = now
 		return startAt(firstStart)
+	case st.Since == 0: // written by 0.1.1, which removed old windows without moving Floor
+		oldest := floorTo(now-s.opts.Retention.Milliseconds(), s.dur())
+		for k := range st.Windows {
+			if w, err := strconv.ParseInt(k, 10, 64); err == nil {
+				oldest = min(oldest, w)
+			}
+		}
+		s.st.Since = sinceAlways
+		return startAt(max(st.Floor, oldest))
 	}
 	return nil
 }
@@ -625,10 +653,12 @@ func (s *Shipper) withoutReplicaLabels(l labels.Labels) labels.Labels {
 // compactor produced by deduplicating replicas (see isDedupOf). Blocks of other
 // replicas do not count (each replica ships its own data), nor do blocks
 // marked for deletion (they are being replaced or expire). Unreadable metadata
-// or marker state fails the scan (fail closed). Blocks created before the
-// windows we could still build are skipped without reading them.
-func (s *Shipper) scanBucket(ctx context.Context) error {
+// or marker state fails the scan (fail closed), with a bucketError if the
+// bucket is the problem. Blocks created before the windows we could still build
+// are skipped without reading them.
+func (s *Shipper) scanBucket(ctx context.Context) (err error) {
 	start, scannedAt := time.Now(), s.now()
+	defer func() { s.scannedAt, s.scanErr = scannedAt, err }()
 	horizon := floorTo(scannedAt-s.opts.Retention.Milliseconds(), s.dur())
 	oldest := horizon - 24*time.Hour.Milliseconds() // allows for clock differences
 	var ids []string
@@ -639,7 +669,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 		}
 		return nil
 	}); err != nil {
-		return fmt.Errorf("iter bucket: %w", err)
+		return &bucketError{fmt.Errorf("iter bucket: %w", err)}
 	}
 	dedupLabels := s.withoutReplicaLabels(s.opts.ExternalLabels)
 
@@ -669,11 +699,16 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 				if s.bkt.IsObjNotFoundErr(err) {
 					return // partial upload or being deleted
 				}
-				fail(err)
+				fail(&bucketError{err})
 				return
 			}
-			m, err := blockbuilder.ReadMeta(rc)
+			b, err := io.ReadAll(rc)
 			rc.Close()
+			if err != nil {
+				fail(&bucketError{err})
+				return
+			}
+			m, err := blockbuilder.ReadMeta(bytes.NewReader(b))
 			if err != nil {
 				fail(err)
 				return
@@ -689,7 +724,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 			}
 			isMarked, err := s.bkt.Exists(ctx, path.Join(id, blockbuilder.DeletionMarkFilename))
 			if err != nil {
-				fail(err)
+				fail(&bucketError{err})
 				return
 			}
 			mu.Lock()
@@ -712,7 +747,7 @@ func (s *Shipper) scanBucket(ctx context.Context) error {
 	slices.SortFunc(covered, func(a, b interval) int {
 		return cmp.Or(cmp.Compare(a.mint, b.mint), cmp.Compare(b.maxt, a.maxt), cmp.Compare(a.created, b.created))
 	})
-	s.covered, s.scannedAt = covered, scannedAt
+	s.covered = covered
 	s.logger.Info("bucket scanned", "blocks", len(ids), "covering_ours", len(covered), "marked_for_deletion", marked,
 		"took", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -741,13 +776,69 @@ func (s *Shipper) isDedupOf(bl, dedupLabels labels.Labels) bool {
 // a block uploaded into that range would overlap.
 func (s *Shipper) rescanLate(ctx context.Context, w int64) error {
 	now := s.now()
-	if !s.opts.ScanBucket || now < s.dueAt(w+s.dur()) || now-s.scannedAt < rescanAfter.Milliseconds() {
+	if !s.opts.ScanBucket || now < s.dueAt(w+s.dur()) {
 		return nil
 	}
-	if err := s.scanBucket(ctx); err != nil {
+	err := s.scanErr
+	if age := now - s.scannedAt; age < 0 || age >= rescanAfter.Milliseconds() { // < 0: the clock went back
+		err = s.scanBucket(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("scan bucket before shipping a late window: %w", err)
 	}
 	return nil
+}
+
+// mayBeMerging reports whether Compactor can be merging the blocks around the
+// missing window [mint, maxt) at the moment. The bucket scan doesn't show that,
+// and a block uploaded now wouldn't stop it: Compactor ignores new blocks for its
+// --consistency-delay, and then halts because they overlap the merged block.
+//
+// This follows Compactor's planner, which never merges the newest block. It
+// merges the blocks in a range once there is a newer block, or two if the first
+// or last window of the range is missing.
+func (s *Shipper) mayBeMerging(mint, maxt int64) bool {
+	if !s.opts.ScanBucket {
+		return false
+	}
+	const never = math.MaxInt64
+	now := s.now()
+	for _, r := range mergeRanges {
+		start := floorTo(mint, r.Milliseconds())
+		end := start + r.Milliseconds()
+		// When there were blocks on both sides of the window, and at both ends of the range.
+		before, after, first, last := int64(never), int64(never), int64(never), int64(never)
+		newer := []int64{never, never}
+		for _, iv := range s.covered {
+			switch {
+			case iv.sameStreamBlock == "":
+				return false // the bucket has deduplicated blocks: overlaps are merged, see holds
+			case iv.mint >= end:
+				newer = append(newer, iv.created)
+			case iv.mint >= start && iv.maxt <= mint:
+				before = min(before, iv.created)
+				if iv.mint == start {
+					first = min(first, iv.created)
+				}
+			case iv.mint >= maxt && iv.maxt <= end:
+				after = min(after, iv.created)
+				if iv.maxt == end {
+					last = min(last, iv.created)
+				}
+			}
+		}
+		slices.Sort(newer)
+		ready := []int64{max(first, last, newer[0]), max(before, after, newer[1])}
+		if start < s.scannedAt-s.opts.Retention.Milliseconds() { // older blocks weren't scanned: there may be some
+			ready = append(ready, max(last, newer[0]), max(after, newer[1]))
+		}
+		for _, since := range ready {
+			if now >= since && now-since < mergeWait.Milliseconds() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // holds reports whether block iv has the data of the window starting at w,
@@ -766,14 +857,15 @@ func (s *Shipper) holds(iv interval, w int64) bool {
 		return true // not merged, so there is no gap in it
 	}
 	// Every window with data has one source block. The sources we don't know must
-	// be enough for the windows we don't know.
+	// be enough for the windows we don't know (see also checkForData).
 	hasSource := func(id string) bool {
 		return id != "" && slices.ContainsFunc(iv.sources, func(u ulid.ULID) bool { return u.String() == id })
 	}
 	unknownSources, unknownWindows := len(iv.sources), 0
 	for x := floorTo(iv.mint, s.dur()); x < iv.maxt; x += s.dur() {
+		hasData, checked := s.hasData[x]
 		switch ws := s.st.Windows[key(x)]; {
-		case ws.Status == statusEmpty:
+		case ws.Status == statusEmpty || (checked && !hasData):
 		case hasSource(ws.ULID):
 			unknownSources--
 		default:
@@ -783,16 +875,37 @@ func (s *Shipper) holds(iv interval, w int64) bool {
 	return unknownSources >= unknownWindows
 }
 
+// checkForData asks VictoriaMetrics which windows of a merged block that the
+// state doesn't know have no data, so that holds doesn't expect them in it.
+// After a state loss, one empty window would make all others look missing.
+func (s *Shipper) checkForData(ctx context.Context, iv interval) error {
+	oldest := floorTo(s.now()-s.opts.Retention.Milliseconds(), s.dur()) + s.dur() // older data can be gone
+	for x := max(floorTo(iv.mint, s.dur()), oldest); x < iv.maxt; x += s.dur() {
+		if _, checked := s.hasData[x]; checked {
+			continue
+		}
+		if status, _ := s.WindowStatus(x); status == statusUploaded || status == statusEmpty {
+			continue
+		}
+		found, err := s.vm.HasSamples(ctx, x, x+s.dur()-1)
+		if err != nil {
+			return fmt.Errorf("check which windows of block %s have data: %w", iv.sameStreamBlock, err)
+		}
+		s.hasData[x] = found
+	}
+	return nil
+}
+
 // coverage is what the bucket has for a window.
 type coverage struct {
 	full    bool  // blocks have all of it
 	created int64 // when the newest of those blocks became available (ms)
 	// Otherwise, blocks with our external labels that a new block would overlap:
-	conflict string // has part of the window
-	merged   string // was compacted across the window without having its data
+	conflict string    // has part of the window
+	merged   *interval // was compacted across the window without having its data
 }
 
-func (c coverage) overlaps() bool { return c.conflict != "" || c.merged != "" }
+func (c coverage) overlaps() bool { return c.conflict != "" || c.merged != nil }
 
 func (s *Shipper) coverage(mint, maxt int64) coverage {
 	var c coverage
@@ -805,7 +918,9 @@ func (s *Shipper) coverage(mint, maxt int64) coverage {
 			continue
 		}
 		if !s.holds(iv, mint) {
-			c.merged = cmp.Or(c.merged, iv.sameStreamBlock)
+			if iv.sameStreamBlock != "" {
+				c.merged = &iv
+			}
 			continue
 		}
 		c.conflict = cmp.Or(c.conflict, iv.sameStreamBlock)
@@ -913,20 +1028,8 @@ func (s *Shipper) dropAttempt(w int64) {
 func (s *Shipper) unshipped(now int64) (abandoned, todo []int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Outcomes from before the retention are pruned, oldest first. Start at the
-	// oldest one left: after a long downtime, that is before the retention.
-	first := s.st.Floor
-	if len(s.st.Windows) > 0 {
-		oldest := floorTo(now-s.opts.Retention.Milliseconds(), s.dur())
-		for k := range s.st.Windows {
-			if w, err := strconv.ParseInt(k, 10, 64); err == nil {
-				oldest = min(oldest, w)
-			}
-		}
-		first = max(first, oldest)
-	}
 	cutoff := s.catchUpCutoff(now)
-	for w := first; s.dueAt(w) <= now; w += s.dur() {
+	for w := s.st.Floor; s.dueAt(w) <= now; w += s.dur() {
 		if _, ok := s.st.Windows[key(w)]; ok {
 			continue
 		}
@@ -939,26 +1042,28 @@ func (s *Shipper) unshipped(now int64) (abandoned, todo []int64) {
 	return abandoned, todo
 }
 
-// reopenFutureWindows forgets windows without data that haven't closed yet.
-// They were recorded while the clock was ahead.
-func (s *Shipper) reopenFutureWindows(now int64) error {
-	future := func(k string, ws windowState) bool {
+// recoverFromClockJump repairs state written while the clock was ahead.
+func (s *Shipper) recoverFromClockJump(now int64) error {
+	// Windows that haven't closed yet can't be done.
+	early := func(k string, ws windowState) bool {
 		w, err := strconv.ParseInt(k, 10, 64)
 		return err == nil && w+s.dur() > now && (ws.Status == statusEmpty || ws.Status == statusAbandoned)
 	}
 	s.mu.Lock()
-	n := 0
-	for k, ws := range s.st.Windows {
-		if future(k, ws) {
-			n++
-		}
-	}
+	next := s.st.clone()
 	s.mu.Unlock()
-	if n == 0 {
+	maps.DeleteFunc(next.Windows, early)
+	switch {
+	case next.Since > now: // the first start
+		next.Since, next.Floor = now, floorTo(now-s.opts.InitialBackfill.Milliseconds(), s.dur())
+	case next.Floor > now: // moved by prune: find out from the bucket what was shipped
+		next.Floor = s.catchUpCutoff(now)
+	}
+	if len(next.Windows) == len(s.st.Windows) && next.Floor == s.st.Floor {
 		return nil
 	}
-	s.logger.Warn("the clock went back: windows recorded as empty or abandoned haven't closed yet, handling them again", "windows", n)
-	return s.update(func(st *state) { maps.DeleteFunc(st.Windows, future) })
+	s.logger.Warn("the clock went back: handling windows again that were recorded while it was ahead")
+	return s.update(func(st *state) { *st = next })
 }
 
 // Sync ships all closed windows that are not shipped yet, oldest first.
@@ -967,7 +1072,7 @@ func (s *Shipper) Sync(ctx context.Context) error {
 		return err
 	}
 	now, dur := s.now(), s.dur()
-	if err := s.reopenFutureWindows(now); err != nil {
+	if err := s.recoverFromClockJump(now); err != nil {
 		return err
 	}
 	abandoned, todo := s.unshipped(now)
@@ -1046,8 +1151,10 @@ func (s *Shipper) updateGauges() {
 	s.storeStart.Set(float64(s.OldestUnshipped()) / 1000)
 }
 
+// prune removes outcomes that no longer matter. Every older window has one, so
+// Floor moves along.
 func (s *Shipper) prune() {
-	horizon := s.now() - s.opts.Retention.Milliseconds() - 24*time.Hour.Milliseconds()
+	horizon := floorTo(s.now()-s.opts.Retention.Milliseconds(), s.dur()) - 24*time.Hour.Milliseconds()
 	stale := func(k string) bool {
 		ms, err := strconv.ParseInt(k, 10, 64)
 		return err != nil || ms < horizon
@@ -1069,6 +1176,7 @@ func (s *Shipper) prune() {
 		_ = s.update(func(st *state) {
 			maps.DeleteFunc(st.Windows, func(k string, _ windowState) bool { return stale(k) })
 			maps.DeleteFunc(st.Inflight, func(k string, _ string) bool { return stale(k) })
+			st.Floor = max(st.Floor, floorTo(horizon+s.dur()-1, s.dur()))
 		})
 	}
 }
@@ -1082,6 +1190,15 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		return err
 	}
 	cov := s.coverage(mint, maxt)
+	if cov.merged != nil {
+		if err := s.checkForData(ctx, *cov.merged); err != nil {
+			return err
+		}
+		cov = s.coverage(mint, maxt)
+	}
+	if !cov.full && !cov.overlaps() && s.mayBeMerging(mint, maxt) {
+		return errors.New("Compactor may be merging the blocks around this late window; waiting for the result")
+	}
 
 	// 1. Resolve an earlier attempt that may have reached the bucket.
 	s.mu.Lock()
@@ -1091,7 +1208,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		if !cov.full && !cov.overlaps() && a.block != nil && a.block.ULID.String() == inflight {
 			return s.upload(ctx, logger, mint, maxt, a) // same block, same ULID: idempotent
 		}
-		complete, err := s.reconcileOne(ctx, mint, inflight, !cov.full && cov.merged == "")
+		complete, err := s.reconcileOne(ctx, mint, inflight, !cov.full && cov.merged == nil)
 		if err != nil {
 			return &bucketError{fmt.Errorf("resolve in-flight block %s: %w", inflight, err)}
 		}
@@ -1111,12 +1228,12 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		s.windows.WithLabelValues("covered").Inc()
 		return nil
 	}
-	if cov.merged != "" {
+	if cov.merged != nil {
 		if err := s.update(func(st *state) { st.Windows[k] = windowState{Status: statusAbandoned} }); err != nil {
 			return err
 		}
 		s.windows.WithLabelValues("abandoned").Inc()
-		logger.Error("window is missing from the bucket, and Compactor already merged the blocks around it; not uploading it, because Compactor halts on overlapping blocks", "merged_block", cov.merged)
+		logger.Error("Compactor merged the blocks around this window, but it isn't known to be in the merged block; not uploading it, because Compactor halts on overlapping blocks", "merged_block", cov.merged.sameStreamBlock)
 		return nil
 	}
 	if cov.conflict != "" {
@@ -1132,6 +1249,7 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 				RunBufferBytes:  s.opts.RunBufferBytes,
 				ExternalLabels:  s.opts.ExternalLabels,
 				CoalesceSamples: s.opts.CoalesceSamples,
+				Created:         time.UnixMilli(s.now()),
 			}, mint, maxt, func(ctx context.Context, fn func(*vm.Series) error) error {
 				return s.vm.ExportWindow(ctx, mint, maxt-1, format, fn)
 			})
@@ -1166,8 +1284,8 @@ func (s *Shipper) shipWindow(ctx context.Context, mint, maxt int64, a *attempt) 
 		if err := s.rescanLate(ctx, mint); err != nil {
 			return err
 		}
-		if cov := s.coverage(mint, maxt); cov.full || cov.overlaps() {
-			return errors.New("the bucket got blocks for this window during the build; checking it again")
+		if cov := s.coverage(mint, maxt); cov.full || cov.overlaps() || s.mayBeMerging(mint, maxt) {
+			return errors.New("the bucket got blocks around this window during the build; checking it again")
 		}
 	}
 	id := a.block.ULID.String()
