@@ -9,6 +9,11 @@ To release: rename `Unreleased` to the new version with the date, then push a ta
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-26
+
+Tested with VictoriaMetrics v1.158.0 (single-node and cluster) and Thanos v0.42.5. The container
+image is `ghcr.io/droppers/vm-thanos-bridge:v0.1.2`.
+
 ### Added
 
 - `vmbridge_shipper_ready`, and an alert for a shipper that can't start.
@@ -91,6 +96,7 @@ linux/arm64); binaries for Linux and macOS are attached to the release. See the
 configuration, monitoring, and
 [limitations](https://github.com/Droppers/vm-thanos-bridge/blob/v0.1.0/docs/compatibility.md#limitations).
 
-[Unreleased]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Droppers/vm-thanos-bridge/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Droppers/vm-thanos-bridge/releases/tag/v0.1.0
